@@ -11,12 +11,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Generic, Mapping, TypeVar
 
-from .analytics import (
-    PortfolioRisk,
-    PortfolioValuation,
-    calculate_risk,
-    calculate_valuation,
-)
 from .fundamentals import (
     CompanyFundamentals,
     FundamentalsProvider,
@@ -59,7 +53,7 @@ class Retrieved(Generic[T]):
     def metadata(self) -> dict[str, object]:
         return {
             "retrieval": "cache" if self.from_cache else "fresh",
-            "fetched_at": self.fetched_at.isoformat(),
+            "retrieved_at": self.fetched_at.isoformat(),
             "age_minutes": round(self.age_minutes, 1),
         }
 
@@ -86,8 +80,8 @@ class MarketDataService:
         self._news_provider = news_provider
         self._ttl = ttl
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._period = period
-        self._interval = interval
+        self.period = period
+        self.interval = interval
         self._cache: dict[tuple[str, str, str], tuple[object, datetime]] = {}
 
     def get_snapshot(
@@ -106,8 +100,8 @@ class MarketDataService:
                 provider_symbols=provider_symbols,
                 price_provider=self._price_provider,
                 fx_provider=self._fx_provider,
-                period=self._period,
-                interval=self._interval,
+                period=self.period,
+                interval=self.interval,
             )
             if snapshot.issues:
                 raise AnalysisDataUnavailable(snapshot)
@@ -168,23 +162,3 @@ class MarketDataService:
         value = fetch()
         self._cache[key] = (value, now)
         return Retrieved(value=value, fetched_at=now, from_cache=False, age_minutes=0.0)
-
-
-def calculate_analysis(
-    portfolio: Portfolio, snapshot: AnalysisSnapshot
-) -> tuple[PortfolioValuation, PortfolioRisk]:
-    """Value and risk-score any portfolio (original or hypothetical) using the
-    snapshot's price and FX data. The snapshot itself is never modified."""
-    valuation = calculate_valuation(
-        portfolio,
-        snapshot.price_histories,
-        snapshot.current_fx_rates_to_base,
-        base_currency=snapshot.base_currency,
-    )
-    risk = calculate_risk(
-        portfolio,
-        valuation,
-        snapshot.price_histories,
-        snapshot.dated_fx_rates_to_base,
-    )
-    return valuation, risk

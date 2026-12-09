@@ -7,7 +7,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event
 from google.genai import types
 
-from ..data_service import MarketDataService
+from ..data.service import MarketDataService
 from ..tools import state as st
 from .financial import create_financial_analyst
 from .news import create_news_analyst

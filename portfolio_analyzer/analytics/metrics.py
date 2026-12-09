@@ -8,8 +8,9 @@ from typing import Mapping
 
 import numpy as np
 
-from .market_data import PriceHistory
-from .portfolio import Portfolio, PortfolioHolding
+from ..data.market_data import PriceHistory
+from ..data.portfolio import Portfolio, PortfolioHolding
+from ..data.snapshot import AnalysisSnapshot
 
 HoldingKey = tuple[str, str]
 FXRate = Decimal | float | int
@@ -52,6 +53,8 @@ class HoldingRisk:
     symbol: str
     exchange: str
     observations: int
+    start_date: date | None
+    end_date: date | None
     annualized_volatility_percent: float | None
     maximum_drawdown_percent: float | None
 
@@ -61,6 +64,8 @@ class HoldingCorrelation:
     first_symbol: str
     second_symbol: str
     observations: int
+    start_date: date | None
+    end_date: date | None
     correlation: float | None
 
 
@@ -69,6 +74,8 @@ class PortfolioRisk:
     base_currency: str
     methodology: str
     observations: int
+    start_date: date | None
+    end_date: date | None
     annualized_volatility_percent: float | None
     maximum_drawdown_percent: float | None
     holdings: tuple[HoldingRisk, ...]
@@ -263,6 +270,8 @@ def calculate_risk(
                 symbol=holding.symbol,
                 exchange=holding.exchange,
                 observations=len(returns),
+                start_date=min(prices),
+                end_date=max(prices),
                 annualized_volatility_percent=_annualized_volatility(returns),
                 maximum_drawdown_percent=_maximum_drawdown(prices),
             )
@@ -306,6 +315,8 @@ def calculate_risk(
             "converted using dated FX rates."
         ),
         observations=len(portfolio_returns),
+        start_date=sorted_dates[0] if sorted_dates else None,
+        end_date=sorted_dates[-1] if sorted_dates else None,
         annualized_volatility_percent=_annualized_volatility(portfolio_returns),
         maximum_drawdown_percent=_maximum_drawdown_from_returns(portfolio_returns),
         holdings=tuple(holding_risks),
@@ -340,6 +351,8 @@ def _calculate_correlations(
                     first_symbol=holdings[first_key].symbol,
                     second_symbol=holdings[second_key].symbol,
                     observations=len(paired_returns),
+                    start_date=shared_dates[0] if shared_dates else None,
+                    end_date=shared_dates[-1] if shared_dates else None,
                     correlation=correlation,
                 )
             )
@@ -400,3 +413,23 @@ def _positive_float(value: FXRate, *, name: str) -> float:
     if not isfinite(number) or number <= 0:
         raise PortfolioAnalyticsError(f"{name} must be a positive finite number.")
     return number
+
+
+def calculate_analysis(
+    portfolio: Portfolio, snapshot: AnalysisSnapshot
+) -> tuple[PortfolioValuation, PortfolioRisk]:
+    """Value and risk-score any portfolio (original or hypothetical) using the
+    snapshot's price and FX data. The snapshot itself is never modified."""
+    valuation = calculate_valuation(
+        portfolio,
+        snapshot.price_histories,
+        snapshot.current_fx_rates_to_base,
+        base_currency=snapshot.base_currency,
+    )
+    risk = calculate_risk(
+        portfolio,
+        valuation,
+        snapshot.price_histories,
+        snapshot.dated_fx_rates_to_base,
+    )
+    return valuation, risk

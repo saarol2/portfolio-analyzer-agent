@@ -1,12 +1,12 @@
 import unittest
 from datetime import timedelta
 
-from portfolio_analyzer.data_service import AnalysisDataUnavailable
-from portfolio_analyzer.market_data import MarketDataUnavailable
+from portfolio_analyzer.data.service import AnalysisDataUnavailable
+from portfolio_analyzer.data.market_data import MarketDataUnavailable
 
 from fakes import CSV, NOW, make_data
-from portfolio_analyzer.portfolio import parse_portfolio_csv
-from portfolio_analyzer.symbols import resolve_yahoo_symbols
+from portfolio_analyzer.data.portfolio import parse_portfolio_csv
+from portfolio_analyzer.data.symbols import resolve_yahoo_symbols
 import io
 
 PORTFOLIO = parse_portfolio_csv(io.StringIO(CSV))

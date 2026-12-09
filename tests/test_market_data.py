@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pandas as pd
 
-from portfolio_analyzer.market_data import (
+from portfolio_analyzer.data.market_data import (
     FXRateBar,
     FXRateHistory,
     MarketDataError,

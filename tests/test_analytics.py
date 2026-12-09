@@ -3,13 +3,13 @@ import unittest
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from portfolio_analyzer.analytics import (
+from portfolio_analyzer.analytics.metrics import (
     PortfolioAnalyticsError,
     calculate_risk,
     calculate_valuation,
 )
-from portfolio_analyzer.market_data import PriceBar, PriceHistory
-from portfolio_analyzer.portfolio import parse_portfolio_csv
+from portfolio_analyzer.data.market_data import PriceBar, PriceHistory
+from portfolio_analyzer.data.portfolio import parse_portfolio_csv
 
 
 def _history(
@@ -163,6 +163,29 @@ class PortfolioRiskTests(unittest.TestCase):
         )
         self.assertEqual(len(result.correlations), 1)
         self.assertAlmostEqual(result.correlations[0].correlation or 0, -1, places=8)
+
+    def test_reports_the_historical_period_each_metric_was_calculated_from(self) -> None:
+        portfolio = parse_portfolio_csv(
+            _csv("AAA,NYSE,1,100,EUR\nBBB,NASDAQ,1,100,EUR\n")
+        )
+        long_days = ("2025-01-02", "2025-01-03", "2025-01-04", "2025-01-05")
+        short_days = long_days[1:]  # BBB history starts one day later
+        histories = {
+            ("AAA", "NYSE"): _history("AAA", tuple(zip(long_days, (100, 101, 103, 102), (100, 101, 103, 102)))),
+            ("BBB", "NASDAQ"): _history("BBB", tuple(zip(short_days, (50, 52, 51), (50, 52, 51)))),
+        }
+        valuation = calculate_valuation(portfolio, histories, {"EUR": 1}, base_currency="EUR")
+
+        result = calculate_risk(portfolio, valuation, histories, {})
+
+        aaa, bbb = result.holdings
+        self.assertEqual((aaa.start_date, aaa.end_date), (date(2025, 1, 2), date(2025, 1, 5)))
+        self.assertEqual((bbb.start_date, bbb.end_date), (date(2025, 1, 3), date(2025, 1, 5)))
+        # Portfolio and correlation use only the dates every series shares.
+        self.assertEqual((result.start_date, result.end_date), (date(2025, 1, 3), date(2025, 1, 5)))
+        pair = result.correlations[0]
+        self.assertEqual((pair.start_date, pair.end_date), (date(2025, 1, 3), date(2025, 1, 5)))
+        self.assertEqual(result.observations, 2)
 
     def test_requires_adjusted_prices_and_dated_foreign_exchange_rates(self) -> None:
         portfolio = parse_portfolio_csv(_csv("AAA,LSE,1,10,GBP\n"))

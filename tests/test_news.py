@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import yfinance
 
-from portfolio_analyzer.news import (
+from portfolio_analyzer.data.news import (
     NewsUnavailable,
     YahooFinanceNewsProvider,
 )

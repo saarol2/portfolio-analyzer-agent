@@ -3,11 +3,11 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import MappingProxyType
 
-from portfolio_analyzer.competitors import (
+from portfolio_analyzer.analytics.competitors import (
     build_peer_comparison_candidates,
     serialize_peer_comparison_candidates,
 )
-from portfolio_analyzer.fundamentals import (
+from portfolio_analyzer.data.fundamentals import (
     CompanyFundamentals,
     FundamentalMetric,
 )

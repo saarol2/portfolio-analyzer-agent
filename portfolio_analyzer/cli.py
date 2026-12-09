@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .app import PortfolioChat, TurnResult
-from .portfolio import PortfolioCsvError
-from .symbols import SymbolMapError, YahooSymbolResolutionError
+from .data.portfolio import PortfolioCsvError
+from .data.symbols import SymbolMapError, YahooSymbolResolutionError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 

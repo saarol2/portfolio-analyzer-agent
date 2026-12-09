@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest.mock import Mock
 
-from portfolio_analyzer.fundamentals import (
+from portfolio_analyzer.data.fundamentals import (
     FundamentalsUnavailable,
     YahooFinanceFundamentalsProvider,
 )

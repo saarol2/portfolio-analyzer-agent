@@ -6,8 +6,8 @@ from typing import Callable
 
 from google.adk.tools import ToolContext
 
-from ..data_service import MarketDataService
-from ..portfolio import Portfolio
+from ..data.service import MarketDataService
+from ..data.portfolio import Portfolio
 from . import state as st
 
 ACTIONS = ("set_quantity", "change_percent", "remove")

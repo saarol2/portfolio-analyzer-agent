@@ -11,8 +11,8 @@ import uuid
 from decimal import Decimal
 from typing import Any, Mapping
 
-from ..portfolio import Portfolio, PortfolioHolding
-from ..snapshot import HoldingKey
+from ..data.portfolio import Portfolio, PortfolioHolding
+from ..data.snapshot import HoldingKey
 
 CONVERSATION_ID = "conversation_id"
 PORTFOLIO = "portfolio"
@@ -105,24 +105,13 @@ def load_scenario(state: Mapping[str, Any], scenario_id: str) -> tuple[str, Port
     return entry["description"], _holdings_from_json(entry["holdings"])
 
 
-def resolve_symbol(state: Mapping[str, Any], text: str) -> str:
-    """Turn a CSV symbol ('NOVO-B') or Yahoo ticker into a Yahoo ticker.
-
-    Anything that does not match a holding is passed through unchanged, so
-    specialists can also look up competitors that are not in the portfolio.
-    """
+def holding_ticker(state: Mapping[str, Any], text: str) -> str | None:
+    """Yahoo ticker of the portfolio holding named by ``text`` (CSV symbol or
+    Yahoo ticker, case-insensitive), or None if it is not a holding."""
     wanted = text.strip().casefold()
-    provider_symbols = load_provider_symbols(state) if has_portfolio(state) else {}
-    for (symbol, _exchange), ticker in provider_symbols.items():
+    for (symbol, _exchange), ticker in load_provider_symbols(state).items():
         if wanted in (symbol.casefold(), ticker.casefold()):
             return ticker
-    return text.strip()
-
-
-def holding_for_ticker(state: Mapping[str, Any], ticker: str) -> HoldingKey | None:
-    for key, value in load_provider_symbols(state).items():
-        if value.casefold() == ticker.casefold():
-            return key
     return None
 
 

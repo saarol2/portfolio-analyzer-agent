@@ -5,7 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal, Mapping, Sequence
 
-from .fundamentals import (
+from ..data.fundamentals import (
     CompanyFundamentals,
     FundamentalMetricName,
     FundamentalPeriod,

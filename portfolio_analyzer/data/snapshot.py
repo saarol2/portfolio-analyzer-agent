@@ -1,4 +1,4 @@
-"""Per-analysis shared market-data snapshot with request-scoped de-duplication."""
+"""Price and FX data shared by one analysis, with request-scoped de-duplication."""
 
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -6,11 +6,6 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Literal, Mapping
 
-from .fundamentals import (
-    CompanyFundamentals,
-    FundamentalsError,
-    FundamentalsProvider,
-)
 from .market_data import (
     FXRateHistory,
     FXRateProvider,
@@ -21,7 +16,6 @@ from .market_data import (
     current_fx_rates_to_base,
     dated_fx_rates_to_base,
 )
-from .news import CompanyNews, NewsDataError, NewsProvider, NewsUnavailable
 from .portfolio import Portfolio
 
 HoldingKey = tuple[str, str]
@@ -29,7 +23,7 @@ HoldingKey = tuple[str, str]
 
 @dataclass(frozen=True)
 class RetrievalIssue:
-    data_kind: Literal["price_history", "fx_history", "fundamentals", "news"]
+    data_kind: Literal["price_history", "fx_history"]
     identifier: str
     message: str
 
@@ -40,8 +34,6 @@ class AnalysisSnapshot:
     base_currency: str
     provider_symbols: Mapping[HoldingKey, str]
     price_histories: Mapping[HoldingKey, PriceHistory]
-    fundamentals: Mapping[HoldingKey, CompanyFundamentals]
-    news: Mapping[HoldingKey, CompanyNews]
     fx_histories: Mapping[str, FXRateHistory]
     current_fx_rates_to_base: Mapping[str, Decimal]
     dated_fx_rates_to_base: Mapping[str, Mapping[date, Decimal]]
@@ -61,17 +53,13 @@ def build_analysis_snapshot(
     provider_symbols: Mapping[HoldingKey, str],
     price_provider: PriceHistoryProvider,
     fx_provider: FXRateProvider,
-    fundamentals_provider: FundamentalsProvider | None = None,
-    news_provider: NewsProvider | None = None,
     period: str = "1y",
     interval: str = "1d",
 ) -> AnalysisSnapshot:
     """Fetch each distinct provider symbol and FX pair at most once per run.
 
-    Optional fundamentals and news are shared by provider symbol as well.
-    Expected provider data errors are retained as explicit issues, allowing a
-    caller to present partial data without treating unavailable data as valid.
-    Unexpected exceptions are not hidden.
+    Expected provider data errors are retained as explicit issues rather than
+    treated as valid data. Unexpected exceptions are not hidden.
     """
     normalized_base = _normalize_currency(base_currency)
     holding_key_order = tuple(
@@ -120,12 +108,6 @@ def build_analysis_snapshot(
     price_cache: dict[str, PriceHistory] = {}
     failed_price_cache: dict[str, MarketDataError] = {}
     price_histories: dict[HoldingKey, PriceHistory] = {}
-    fundamentals_cache: dict[str, CompanyFundamentals] = {}
-    failed_fundamentals_cache: dict[str, FundamentalsError] = {}
-    fundamentals_by_holding: dict[HoldingKey, CompanyFundamentals] = {}
-    news_cache: dict[str, CompanyNews] = {}
-    failed_news_cache: dict[str, NewsDataError] = {}
-    news_by_holding: dict[HoldingKey, CompanyNews] = {}
 
     for key, provider_symbol in normalized_symbols.items():
         if provider_symbol not in price_cache and provider_symbol not in failed_price_cache:
@@ -158,81 +140,6 @@ def build_analysis_snapshot(
                     message=str(error),
                 )
             )
-
-        if news_provider is not None:
-            if (
-                provider_symbol not in news_cache
-                and provider_symbol not in failed_news_cache
-            ):
-                try:
-                    company_news = news_provider.get_company_news(provider_symbol)
-                    if company_news.provider_symbol != provider_symbol:
-                        raise NewsDataError(
-                            f"News provider returned "
-                            f"{company_news.provider_symbol!r} for "
-                            f"{provider_symbol!r}."
-                        )
-                    if not company_news.articles:
-                        raise NewsUnavailable(
-                            f"News provider returned no usable articles for "
-                            f"{provider_symbol!r}."
-                        )
-                except NewsDataError as error:
-                    failed_news_cache[provider_symbol] = error
-                else:
-                    news_cache[provider_symbol] = company_news
-                    warnings.extend(
-                        f"{provider_symbol}: {warning}"
-                        for warning in company_news.warnings
-                    )
-
-            if provider_symbol in news_cache:
-                news_by_holding[key] = news_cache[provider_symbol]
-            else:
-                error = failed_news_cache[provider_symbol]
-                issues.append(
-                    RetrievalIssue(
-                        data_kind="news",
-                        identifier=f"{key[0]}/{key[1]} ({provider_symbol})",
-                        message=str(error),
-                    )
-                )
-
-        if fundamentals_provider is not None:
-            if (
-                provider_symbol not in fundamentals_cache
-                and provider_symbol not in failed_fundamentals_cache
-            ):
-                try:
-                    fundamentals = fundamentals_provider.get_company_fundamentals(
-                        provider_symbol
-                    )
-                    if fundamentals.provider_symbol != provider_symbol:
-                        raise FundamentalsError(
-                            f"Fundamentals provider returned "
-                            f"{fundamentals.provider_symbol!r} for "
-                            f"{provider_symbol!r}."
-                        )
-                except FundamentalsError as error:
-                    failed_fundamentals_cache[provider_symbol] = error
-                else:
-                    fundamentals_cache[provider_symbol] = fundamentals
-                    warnings.extend(
-                        f"{provider_symbol}: {warning}"
-                        for warning in fundamentals.warnings
-                    )
-
-            if provider_symbol in fundamentals_cache:
-                fundamentals_by_holding[key] = fundamentals_cache[provider_symbol]
-            else:
-                error = failed_fundamentals_cache[provider_symbol]
-                issues.append(
-                    RetrievalIssue(
-                        data_kind="fundamentals",
-                        identifier=f"{key[0]}/{key[1]} ({provider_symbol})",
-                        message=str(error),
-                    )
-                )
 
     currencies = sorted(
         {
@@ -283,8 +190,6 @@ def build_analysis_snapshot(
         base_currency=normalized_base,
         provider_symbols=MappingProxyType(normalized_symbols),
         price_histories=MappingProxyType(price_histories),
-        fundamentals=MappingProxyType(fundamentals_by_holding),
-        news=MappingProxyType(news_by_holding),
         fx_histories=MappingProxyType(fx_histories),
         current_fx_rates_to_base=MappingProxyType(current_rates),
         dated_fx_rates_to_base=MappingProxyType(

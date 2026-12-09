@@ -14,9 +14,9 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from .agents import create_portfolio_manager
-from .data_service import MarketDataService
-from .portfolio import load_portfolio_csv
-from .symbols import load_symbol_map, resolve_yahoo_symbols
+from .data.service import MarketDataService
+from .data.portfolio import load_portfolio_csv
+from .data.symbols import load_symbol_map, resolve_yahoo_symbols
 from .tools import state as st
 
 APP_NAME = "portfolio_analyzer"

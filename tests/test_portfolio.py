@@ -3,7 +3,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
-from portfolio_analyzer.portfolio import (
+from portfolio_analyzer.data.portfolio import (
     PortfolioCsvError,
     load_portfolio_csv,
     parse_portfolio_csv,
@@ -11,8 +11,11 @@ from portfolio_analyzer.portfolio import (
 
 
 class PortfolioCsvTests(unittest.TestCase):
+    SAMPLE = Path(__file__).resolve().parents[1] / "mock_positions.csv"
+
+    @unittest.skipUnless(SAMPLE.exists(), "mock_positions.csv is git-ignored and absent")
     def test_loads_project_sample(self) -> None:
-        sample_path = Path(__file__).resolve().parents[1] / "mock_positions.csv"
+        sample_path = self.SAMPLE
 
         portfolio = load_portfolio_csv(sample_path)
 

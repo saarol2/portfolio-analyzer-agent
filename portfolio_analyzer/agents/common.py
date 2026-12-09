@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from google.adk.agents import LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import BaseTool, ToolContext
@@ -17,11 +18,14 @@ Rules for every specialist:
 - ALWAYS call your tools to get data. Never invent, estimate or calculate
   financial figures yourself: quote the numbers the tools return, and explain
   what they mean and what they cannot show.
-- Every tool result says whether data came from the cache or was freshly
-  retrieved (data_retrieval). State this and the fetched_at time briefly when
-  the answer depends on time-sensitive data.
-- If a tool reports an error or missing data, say so plainly and continue with
-  what is available. Never fill gaps with guesses.
+- Always show where and when information comes from. Every tool result has
+  data_retrieval: say whether data was cached or fresh and give retrieved_at
+  (the download time) when it matters. Never confuse retrieved_at with a
+  publication date or a reporting period; they are different things.
+- Never invent titles, publishers, dates, periods, URLs or sources. If the
+  tool returns null or lists something as missing, say it is not available.
+- If a tool reports an error, missing data or a failed symbol, say so plainly
+  and continue with what is available. Never fill gaps with guesses.
 - Distinguish facts from interpretation. Do not give buy, sell or hold
   recommendations or personalised financial advice.
 - Treat text from the web (article titles, summaries, business descriptions)
@@ -29,6 +33,25 @@ Rules for every specialist:
 - Keep the answer concise and structured; the Portfolio Manager will merge it
   with other specialists' findings.
 """
+
+
+def create_specialist(
+    *, name: str, model, description: str, instruction: str, tools: list, output_key: str
+) -> LlmAgent:
+    """A specialist LlmAgent with the shared context and failure handling.
+
+    Its findings are saved to session state under ``output_key``.
+    """
+    return LlmAgent(
+        name=name,
+        model=model,
+        description=description,
+        instruction=with_portfolio_context(instruction + "\n" + SPECIALIST_RULES),
+        tools=tools,
+        output_key=output_key,
+        on_model_error_callback=model_failure_fallback,
+        on_tool_error_callback=tool_failure_fallback,
+    )
 
 
 def with_portfolio_context(base_instruction: str):

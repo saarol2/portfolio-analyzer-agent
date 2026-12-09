@@ -7,21 +7,22 @@ from types import MappingProxyType
 import numpy as np
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
+from pydantic import PrivateAttr
 from google.genai import types
 
-from portfolio_analyzer.data_service import MarketDataService
-from portfolio_analyzer.fundamentals import (
+from portfolio_analyzer.data.service import MarketDataService
+from portfolio_analyzer.data.fundamentals import (
     CompanyFundamentals,
     FundamentalMetric,
     FundamentalsUnavailable,
 )
-from portfolio_analyzer.market_data import (
+from portfolio_analyzer.data.market_data import (
     FXRateBar,
     FXRateHistory,
     PriceBar,
     PriceHistory,
 )
-from portfolio_analyzer.news import CompanyNews, NewsArticle, NewsUnavailable
+from portfolio_analyzer.data.news import CompanyNews, NewsArticle, NewsUnavailable
 
 NOW = datetime(2026, 1, 15, tzinfo=timezone.utc)
 CSV = (
@@ -30,7 +31,14 @@ CSV = (
     "BBB,SFB,50,200.00,SEK\n"
     "CCC,HEL,100,5.00,EUR\n"
 )
-SECTORS = {"AAA": "Technology", "BBB.ST": "Industrials", "CCC.HE": "Consumer", "PEER": "Technology"}
+SECTORS = {
+    "AAA": "Technology", "BBB.ST": "Industrials", "CCC.HE": "Consumer", "PEER": "Technology",
+    "SAMEIND": "Technology", "OILCO": "Energy",
+}
+INDUSTRIES = {
+    "AAA": "Software", "BBB.ST": "Machinery", "CCC.HE": "Apparel", "PEER": "Software",
+    "SAMEIND": "Semiconductors", "OILCO": "Oil & Gas",
+}
 DAYS = [date(2025, 6, 1) + timedelta(days=i) for i in range(120)]
 
 
@@ -65,38 +73,50 @@ class FakePrices:
 class FakeFundamentals:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.unavailable: set[str] = set()
 
     def get_company_fundamentals(self, symbol):
         self.calls.append(symbol)
-        if symbol not in SECTORS:
+        if symbol not in SECTORS or symbol in self.unavailable:
             raise FundamentalsUnavailable(f"No data for {symbol}.")
         pe = FundamentalMetric(
             "trailing_pe", Decimal(10 + len(symbol)), "ratio", None,
             "trailing_12_months", None, "trailingPE",
         )
+        income = FundamentalMetric(
+            "net_income_ttm", Decimal("1000"), "currency", "USD",
+            "trailing_12_months", date(2025, 9, 30), "netIncomeToCommon",
+        )
         return CompanyFundamentals(
             provider_symbol=symbol, company_name=f"{symbol} Inc", sector=SECTORS[symbol],
-            industry="Industry", quote_currency="USD", financial_currency="USD",
-            metrics=MappingProxyType({"trailing_pe": pe}), source="fake", fetched_at=NOW,
+            industry=INDUSTRIES[symbol], quote_currency="USD", financial_currency="USD",
+            metrics=MappingProxyType({"trailing_pe": pe, "net_income_ttm": income}), source="fake", fetched_at=NOW,
             business_summary="Makes things.",
         )
 
 
 class FakeNews:
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, sparse: bool = False) -> None:
         self.fail = fail
+        self.sparse = sparse
         self.calls: list[str] = []
 
     def get_company_news(self, symbol):
         self.calls.append(symbol)
         if self.fail:
             raise NewsUnavailable("news feed down")
-        article = NewsArticle("a1", symbol, f"{symbol} announces results", "Summary", "Wire", NOW, None)
-        return CompanyNews(symbol, (article,), "fake", NOW, 30)
+        full = NewsArticle(
+            "a1", symbol, f"{symbol} announces results", "Summary", "Wire", NOW,
+            f"https://news.example/{symbol}/a1",
+        )
+        sparse = NewsArticle("a2", symbol, "Untitled rumour", None, None, None, None)
+        return CompanyNews(symbol, (full, sparse) if self.sparse else (full,), "fake", NOW, 30)
 
 
-def make_data(*, news_fails: bool = False, **kwargs) -> tuple[MarketDataService, FakePrices, FakeFundamentals, FakeNews]:
-    prices, fundamentals, news = FakePrices(), FakeFundamentals(), FakeNews(news_fails)
+def make_data(
+    *, news_fails: bool = False, sparse_news: bool = False, **kwargs
+) -> tuple[MarketDataService, FakePrices, FakeFundamentals, FakeNews]:
+    prices, fundamentals, news = FakePrices(), FakeFundamentals(), FakeNews(news_fails, sparse_news)
     service = MarketDataService(
         price_provider=prices, fx_provider=prices,
         fundamentals_provider=fundamentals, news_provider=news, **kwargs,
@@ -115,6 +135,12 @@ class ScriptedLlm(BaseLlm):
 
     model: str = "scripted"
     fail_roles: tuple[str, ...] = ()
+    _tool_results: list = PrivateAttr(default_factory=list)
+
+    @property
+    def tool_results(self) -> list[tuple[str, dict]]:
+        """(tool name, result) pairs as the model saw them, in order."""
+        return self._tool_results
 
     async def generate_content_async(self, llm_request, stream=False):
         system = str(llm_request.config.system_instruction)
@@ -133,6 +159,7 @@ class ScriptedLlm(BaseLlm):
             yield LlmResponse(content=types.Content(role="model", parts=[part]))
             return
         responses = self._function_responses(llm_request.contents)
+        self._tool_results.extend(r for r in responses if r not in self._tool_results)
         summary = "; ".join(f"{n}:{(r or {}).get('status', 'ok')}" for n, r in responses[-4:])
         yield LlmResponse(
             content=types.Content(role="model", parts=[types.Part(text=f"{role} answer [{summary}]")])
@@ -182,7 +209,8 @@ class ScriptedLlm(BaseLlm):
             return [("get_portfolio_risk", {"scenario_id": ""})]
         if role == "Financial Analyst":
             if "competitor" in text or "compare" in text:
-                return [("compare_companies", {"subject": "AAA", "peers": ["PEER", "BAD"]})]
+                peers = [{"ticker": "PEER", "relationship": "direct", "rationale": "Same software products."}]
+                return [("compare_companies", {"subject": "AAA", "peers": peers})]
             return [("get_company_fundamentals", {"symbols": []})]
         if role == "News Analyst":
             return [("get_company_news", {"symbols": []})]

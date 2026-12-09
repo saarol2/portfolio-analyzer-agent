@@ -8,6 +8,7 @@ from google.adk.agents import ParallelAgent, SequentialAgent
 from google.adk.tools import AgentTool
 
 from portfolio_analyzer.agents import create_portfolio_manager
+from portfolio_analyzer.data.market_data import MarketDataUnavailable
 from portfolio_analyzer.app import PortfolioChat
 from portfolio_analyzer.tools import state as st
 
@@ -45,6 +46,12 @@ class AgentTreeTests(unittest.TestCase):
         self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "compare_companies"})
         self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news"})
         self.assertEqual(tool_names(agents["risk_analyst"]), {"get_portfolio_risk", "compare_scenario_risk"})
+
+    def test_manager_instruction_separates_general_questions_from_portfolio_ones(self) -> None:
+        from portfolio_analyzer.agents.manager import INSTRUCTION
+
+        self.assertIn("WITHOUT calling any tool", INSTRUCTION)
+        self.assertIn("MUST be a tool call", INSTRUCTION)
 
     def test_manager_has_no_analysis_tools_of_its_own(self) -> None:
         own = {t.__name__ for t in self.manager.tools if not isinstance(t, AgentTool)}
@@ -109,6 +116,62 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         state = await chat.state()
         for key in (st.FINANCIAL_FINDINGS, st.NEWS_FINDINGS, st.RISK_FINDINGS):
             self.assertIn("answer", state[key])
+
+    async def test_general_concept_question_is_answered_without_delegation(self) -> None:
+        chat = await self.chat()
+        prices, fundamentals, news = chat.providers
+        baseline = len(prices.calls)
+
+        result = await chat.ask("What is the difference between P/E and P/B?")
+
+        self.assertEqual(result.calls, [])
+        self.assertTrue(result.text)
+        self.assertEqual((len(prices.calls), fundamentals.calls, news.calls), (baseline, [], []))
+
+    async def test_news_metadata_reaches_the_analysts_model_without_fabrication(self) -> None:
+        llm = ScriptedLlm()
+        chat = await self.chat(llm=llm, sparse_news=True)
+
+        await chat.ask("Any recent news on my holdings?")
+
+        result = next(r for name, r in llm.tool_results if name == "get_company_news")
+        articles = result["companies"][0]["articles"]
+        self.assertEqual(
+            articles[0]["citation"],
+            "[AAA announces results](https://news.example/AAA/a1) — Wire, 2026-01-15",
+        )
+        self.assertEqual(articles[1]["missing_metadata"], ["publisher", "published_at", "url"])
+        self.assertIsNone(articles[1]["url"])
+        self.assertIn("retrieved_at", result["data_retrieval"][0])
+
+    async def test_competitor_assessment_reaches_the_financial_analyst(self) -> None:
+        llm = ScriptedLlm()
+        chat = await self.chat(llm=llm)
+
+        await chat.ask("Who are the competitors of AAA?")
+
+        result = next(r for name, r in llm.tool_results if name == "compare_companies")
+        self.assertEqual(result["peer_assessments"][0]["assessed_relationship"], "direct_competitor_candidate")
+        self.assertEqual(result["data_retrieval"][0]["retrieval"], "fresh")
+
+    async def test_missing_price_history_fails_only_the_risk_analysis(self) -> None:
+        chat = await self.chat()
+        prices = chat.providers[0]
+        original = prices.get_price_history
+
+        def failing(symbol, **kwargs):
+            if symbol == "AAA":
+                raise MarketDataUnavailable("no prices for AAA")
+            return original(symbol, **kwargs)
+
+        prices.get_price_history = failing
+        result = await chat.ask("analyze my portfolio")
+
+        state = await chat.state()
+        self.assertIn("get_portfolio_risk:error", state[st.RISK_FINDINGS])
+        self.assertIn("get_company_fundamentals:ok", state[st.FINANCIAL_FINDINGS])
+        self.assertIn("get_company_news:ok", state[st.NEWS_FINDINGS])
+        self.assertTrue(result.text)
 
     async def test_failed_news_retrieval_does_not_block_other_specialists(self) -> None:
         chat = await self.chat(news_fails=True)
