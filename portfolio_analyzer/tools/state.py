@@ -7,6 +7,7 @@ Everything stored here is plain JSON-compatible data. The original portfolio
 modified; hypothetical changes live only under ``scenarios``.
 """
 
+import re
 import uuid
 from decimal import Decimal
 from typing import Any, Mapping
@@ -22,6 +23,12 @@ SCENARIOS = "scenarios"
 FINANCIAL_FINDINGS = "financial_findings"
 NEWS_FINDINGS = "news_findings"
 RISK_FINDINGS = "risk_findings"
+# URLs that tools actually retrieved, per tool, so answers can be checked for
+# links no tool ever returned. Separate keys avoid parallel branches overwriting
+# each other's list.
+NEWS_SOURCES = "sources_news"
+RESEARCH_SOURCES = "sources_research"
+RESEARCH_LOG = "research_log"  # one entry per research call: topic, label ceilings, supporting sources
 
 
 def _holdings_to_json(portfolio: Portfolio) -> list[dict[str, str]]:
@@ -133,3 +140,66 @@ def describe_portfolio(state: Mapping[str, Any]) -> str:
         lines.append("Hypothetical scenarios (the real portfolio is unchanged):")
         lines.extend(f"- {sid}: {s['description']}" for sid, s in scenarios.items())
     return "\n".join(lines)
+
+
+def record_sources(state: Any, key: str, urls: list[str]) -> None:
+    """Remember URLs a tool returned (assign a new list so ADK records the change)."""
+    state[key] = sorted({*(state.get(key) or []), *urls})
+
+
+def record_research(state: Any, entry: dict[str, Any]) -> None:
+    """Keep what a research call found (assign a new list so ADK records the change)."""
+    state[RESEARCH_LOG] = [*(state.get(RESEARCH_LOG) or []), entry]
+
+
+def research_section(text: str, state: Mapping[str, Any], since: int) -> str:
+    """Evidence check for the research done this turn, computed from the retrieved sources.
+
+    Specialists and the manager only pass text along, so they can drop citations or
+    soften labels. This section is built in code: the strongest label each cause can
+    carry, the sources that actually support a candidate cause (with an excerpt), and an
+    explicit statement when nothing relevant was found. Sources the text already links
+    are not repeated, and sources that support nothing are never listed.
+    """
+    mentioned = {_normalize_url(u) for u in re.findall(r"https?://[^\s<>\"']+", text)}
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in (state.get(RESEARCH_LOG) or [])[since:]:
+        key = (entry["symbol"], entry["topic"])
+        if key not in best or len(entry["supporting"]) > len(best[key]["supporting"]):
+            best[key] = entry
+    lines = []
+    for entry in best.values():
+        head = f"- *{entry['company']}: {entry['topic']}* ({entry['period']})"
+        if not entry["supporting"]:
+            lines.append(f"{head}: no relevant source was found, so the cause is UNCONFIRMED.")
+            continue
+        groups: dict[str, list[str]] = {}
+        for cause, label in entry["causes"].items():
+            groups.setdefault(label, []).append(cause)
+        parts = [f"at most {label.upper()}: {', '.join(groups[label])}" for label in ("confirmed", "plausible") if label in groups]
+        if "unconfirmed" in groups:
+            parts.append(f"no support in the retrieved sources (UNCONFIRMED): {', '.join(groups['unconfirmed'])}")
+        lines.append(f"{head}: " + "; ".join(parts) + ".")
+        for src in entry["supporting"]:
+            if _normalize_url(src["url"]) in mentioned:
+                lines.append(f"  - {src['citation']}")
+            else:
+                lines.append(f"  - {src['citation']}: \"{src['excerpt']}\"")
+    if not lines:
+        return ""
+    return (
+        "**Evidence check** (computed from the retrieved sources; a label is the strongest the "
+        "evidence allows, and a mention of a cause is not proof that it explains the change):\n"
+        + "\n".join(lines)
+    )
+
+
+def _normalize_url(url: str) -> str:
+    return url.rstrip(".,;:!?)]}>").split("#")[0].rstrip("/").lower()
+
+
+def unverified_links(text: str, state: Mapping[str, Any]) -> list[str]:
+    """Links in ``text`` that no tool retrieved in this conversation."""
+    known = {_normalize_url(u) for key in (NEWS_SOURCES, RESEARCH_SOURCES) for u in state.get(key) or []}
+    found = re.findall(r"https?://[^\s<>\"']+", text)
+    return sorted({url.rstrip(".,;:!?)]}>") for url in found if _normalize_url(url) not in known})

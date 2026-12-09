@@ -74,14 +74,71 @@ Tools return provenance as data, so agents quote it instead of inventing it:
 - `retrieved_at` (download time) is always kept separate from publication dates and reporting
   periods. Each result also says whether it came from the cache or was fresh.
 
+## Financial analysis
+
+`get_financial_analysis` (`analytics/financials.py`, fed by `data/financial_statements.py`) computes
+everything in Python from Yahoo's annual and quarterly statements; each figure carries a `basis`
+(fiscal year / TTM = last four consecutive quarters / latest quarter / forward estimate), a `display`
+string with an ISO currency code (never converted, never "$" for non-USD) and a note.
+
+- **Growth**: revenue YoY, 3-year CAGR, latest-quarter YoY, net income growth.
+- **Profitability**: operating and net margin, ROE, ROIC.
+- **Cash flow**: operating cash flow, capex, FCF (OCF - capex, from the statements), FCF margin,
+  capex/revenue, FCF conversion.
+- **Financial health**: cash, debt, net debt, net debt/EBITDA, interest coverage, current ratio.
+- **Valuation**: trailing/forward P/E, P/S, P/B, EV/EBITDA, FCF yield.
+- **Banks/insurers** get ROE, approximate ROTCE, net interest income growth and price to tangible
+  book; CET1 and net interest margin are listed as unavailable. Metrics are not forced when data is missing.
+- **Data-quality flags** are raised, not hidden: headline vs statement mismatches (net income,
+  revenue, FCF), annual vs quarterly revenue basis mismatch, unusually high margins, large
+  non-operating gains, negative FCF despite profit, missing/gappy TTM, stale data, currency mismatch,
+  provider warnings. Flagged or missing figures are never replaced by other numbers.
+- `summary` detail is used for regular analysis; `detailed` adds all figures and multi-year history.
+
+## Evidence-based research
+
+`research_financial_development` (a tool of the Financial Analyst, `data/research.py`) explains
+notable changes such as falling free cash flow. It uses keyless DuckDuckGo search (`ddgs`), fetches
+pages (HTML or PDF via `pypdf`, size-capped, non-public hosts refused) and returns verbatim passages.
+Source priority: (1) official annual/interim reports and filings, (2) official earnings releases, IR
+material, release wires and transcripts, (3) financial news/analysis. Official means the company's
+own domain (from Yahoo's `website`) or sec.gov. Passages are chosen for relevance to the topic and the
+candidate causes; `cause_support` states, deterministically, whether each cause is mentioned in the
+retrieved text. The agent labels causes **confirmed** (a source states it), **plausible**, or
+**unverified**, and must say a cause cannot be verified when `status` is `no_evidence_found`.
+**Concise vs in-depth is structural.** `/analyze` runs a separate Financial Analyst variant
+(`create_financial_analyst(overview=True)`) whose only tool is `get_financial_analysis`, so it cannot
+research; it lists flagged developments as "not investigated". Research is available only to the
+in-depth analyst (questions asking "why", for detail, sources or competitors).
+
+**Evidence reaches the answer in code, not only through the model.** Every research call is logged in
+session state; after each turn the app appends an *Evidence check* computed from it: the strongest
+label each candidate cause can carry, the citations (publisher, kind, date) of sources that actually
+support a candidate cause (with an excerpt when the text did not link them), and an explicit "no
+relevant source was found" when nothing supported anything. Sources that support nothing are never
+listed. `max_supported_label` is strict: CONFIRMED needs an official source (tier 1-2) with a sentence
+that names the cause, uses an explicit causal connector ("due to", "driven by", "as a result of"), is
+not hedged or forward-looking (uncertainty, may, expected, outlook) and sits in a passage about the
+topic; otherwise the cause is PLAUSIBLE (mentioned) or UNCONFIRMED (not found). News can never
+confirm. Pages that do not mention the company are discarded. Developments (net income decline,
+net margin far below operating margin, capex vs operating cash flow, low/high P/E, non-operating
+gains, FCF deterioration) tell the agent what to investigate and for which period. Detailed analysis
+also returns a multi-year `history_table` (fiscal years plus TTM; gaps stay empty), a
+`period_alignment` check for multi-company comparisons, and, when non-operating income is large,
+its breakdown and an approximate P/E excluding it with the method spelled out.
+Every link the agent writes is checked against the URLs tools actually retrieved; the CLI warns
+about any that were not (`TurnResult.unverified_links`).
+
 ## Competitor validation
 
-The Financial Analyst proposes up to three peers per holding as `{ticker, relationship,
-rationale}`. `compare_companies` rejects invalid, duplicate or unjustified suggestions, peers
-Yahoo has no data for, and peers in a different Yahoo sector. A peer is only a
-`direct_competitor_candidate` if it was claimed direct **and** shares Yahoo's industry; otherwise
-it is a `broader_industry_peer`. These are model suggestions screened by Yahoo's classification,
-not verified facts, and the agent is instructed to say so.
+The Financial Analyst proposes up to three peers per holding as `{ticker, name, relationship,
+rationale}`. `compare_companies` rejects invalid, duplicate or unjustified suggestions, tickers whose
+Yahoo company name does not match the stated name (wrong ticker), peers Yahoo has no data for, and
+peers in a different Yahoo sector. A peer is only a `direct_competitor_candidate` if it was claimed
+direct **and** shares Yahoo's industry; otherwise it is a `broader_industry_peer`. Kept peers are
+compared in one table of ratios (growth, margins, ROE/ROIC, FCF margin, leverage, valuation) with
+periods and data-quality flags. These are model suggestions screened by Yahoo's classification,
+not verified facts, and a lower P/E is not called "undervalued" on its own.
 
 ## Session state and data
 
@@ -103,8 +160,9 @@ not verified facts, and the agent is instructed to say so.
 portfolio_analyzer/
   agents/      manager.py financial.py news.py risk.py pipeline.py common.py
   tools/       manager_tools.py financial_tools.py news_tools.py risk_tools.py state.py
-  data/        portfolio.py symbols.py market_data.py fundamentals.py news.py snapshot.py service.py
-  analytics/   metrics.py (valuation, risk, scenarios' maths)  competitors.py (peer comparability)
+  data/        portfolio.py symbols.py market_data.py fundamentals.py financial_statements.py
+               research.py news.py snapshot.py service.py
+  analytics/   metrics.py (valuation, risk, scenarios' maths)  financials.py (statement metrics, flags)
   app.py       runner, session, tool-call trace      cli.py  terminal loop (no agent logic)
   llm.py       Lehmus model from .env                __main__.py  `python -m portfolio_analyzer`
 tests/         offline tests (scripted LLM + fake providers drive the real ADK agent tree)
@@ -119,6 +177,12 @@ Dependencies point one way: `data` ← `analytics` ← `tools` ← `agents` ← 
   (the tool rejects and reports unavailable ones).
 - Yahoo's sector/industry labels can miss genuine cross-sector competitors, so those are
   rejected conservatively.
+- Financial data is Yahoo's: statements can be missing, restated, or inconsistent with headline
+  figures (flagged, not corrected); CET1 and net interest margin are not available.
+- Research depends on free web search, which is intermittent; SEC EDGAR's API rejects anonymous
+  clients, so filings are found only through search. PDFs are capped (120 pages, 25 MB), paywalled or
+  script-rendered pages cannot be read, and passage selection is keyword-based. Whether a passage
+  really explains a figure is for the model to judge, labelled as confirmed/plausible/unverified.
 - Risk uses one year of daily history and today's weights; it describes the past only.
 - Scenarios can change or remove existing holdings, not add new securities.
 - The News Analyst has no separate article-details tool: Yahoo's feed already returns each

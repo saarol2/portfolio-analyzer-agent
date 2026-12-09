@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Generic, Mapping, TypeVar
 
+from .financial_statements import (
+    CompanyStatements,
+    StatementsProvider,
+    YahooFinanceStatementsProvider,
+)
 from .fundamentals import (
     CompanyFundamentals,
     FundamentalsProvider,
@@ -19,6 +24,7 @@ from .fundamentals import (
 from .market_data import FXRateProvider, PriceHistoryProvider, YahooFinanceProvider
 from .news import CompanyNews, NewsProvider, YahooFinanceNewsProvider
 from .portfolio import Portfolio
+from .research import Evidence, ResearchClient, WebClient
 from .snapshot import AnalysisSnapshot, HoldingKey, build_analysis_snapshot
 
 T = TypeVar("T")
@@ -66,6 +72,8 @@ class MarketDataService:
         fx_provider: FXRateProvider | None = None,
         fundamentals_provider: FundamentalsProvider | None = None,
         news_provider: NewsProvider | None = None,
+        statements_provider: StatementsProvider | None = None,
+        research_client: ResearchClient | None = None,
         ttl: timedelta = DEFAULT_TTL,
         clock: Callable[[], datetime] | None = None,
         period: str = "1y",
@@ -78,6 +86,8 @@ class MarketDataService:
         self._fx_provider = fx_provider or yahoo
         self._fundamentals_provider = fundamentals_provider
         self._news_provider = news_provider
+        self._statements_provider = statements_provider
+        self._research_client = research_client
         self._ttl = ttl
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.period = period
@@ -121,6 +131,28 @@ class MarketDataService:
             provider_symbol,
             lambda: provider.get_company_fundamentals(provider_symbol),
         )
+
+    def get_statements(
+        self, conversation_id: str, provider_symbol: str
+    ) -> Retrieved[CompanyStatements]:
+        if self._statements_provider is None:
+            self._statements_provider = YahooFinanceStatementsProvider()
+        provider = self._statements_provider
+        return self._get(
+            conversation_id,
+            "statements",
+            provider_symbol,
+            lambda: provider.get_company_statements(provider_symbol),
+        )
+
+    def get_research(
+        self, conversation_id: str, identifier: str, gather: Callable[[ResearchClient], Evidence]
+    ) -> Retrieved[Evidence]:
+        """Cached web research; ``identifier`` must describe the whole query."""
+        if self._research_client is None:
+            self._research_client = WebClient()
+        client = self._research_client
+        return self._get(conversation_id, "research", identifier, lambda: gather(client))
 
     def get_news(
         self, conversation_id: str, provider_symbol: str

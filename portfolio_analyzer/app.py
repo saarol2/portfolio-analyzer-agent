@@ -48,6 +48,7 @@ class TraceRecorder(BasePlugin):
 class TurnResult:
     text: str
     calls: list[ToolCall] = field(default_factory=list)
+    unverified_links: list[str] = field(default_factory=list)  # links no tool retrieved
 
     @property
     def agents_consulted(self) -> list[str]:
@@ -104,6 +105,7 @@ class PortfolioChat:
         if self._session_id is None:
             raise RuntimeError("Call start() with a portfolio CSV first.")
         first_call = len(self._trace.calls)
+        researched_before = len((await self.state()).get(st.RESEARCH_LOG) or [])
         text = ""
         async for event in self._runner.run_async(
             user_id=USER_ID,
@@ -112,4 +114,9 @@ class PortfolioChat:
         ):
             if event.is_final_response() and event.content and event.author == "portfolio_manager":
                 text = "".join(p.text or "" for p in event.content.parts or [] if not p.thought)
-        return TurnResult(text=text, calls=self._trace.calls[first_call:])
+        state = await self.state()
+        unverified = st.unverified_links(text, state) if text else []
+        sources = st.research_section(text, state, researched_before)
+        if sources:
+            text = f"{text}\n\n{sources}" if text else sources
+        return TurnResult(text=text, calls=self._trace.calls[first_call:], unverified_links=unverified)

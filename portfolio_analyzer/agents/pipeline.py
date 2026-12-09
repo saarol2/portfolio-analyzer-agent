@@ -59,7 +59,7 @@ def create_full_analysis(model, data: MarketDataService) -> SequentialAgent:
             ParallelAgent(
                 name="parallel_specialists",
                 sub_agents=[
-                    create_financial_analyst(model, data),
+                    create_financial_analyst(model, data, overview=True),
                     create_news_analyst(model, data),
                     create_risk_analyst(model, data),
                 ],

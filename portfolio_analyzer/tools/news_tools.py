@@ -89,6 +89,9 @@ def make_news_tools(data: MarketDataService) -> list[Callable]:
                 continue
             companies.append(serialize_news(result.value))
             retrieval.append({"symbol": ticker, **result.metadata()})
+        st.record_sources(
+            state, st.NEWS_SOURCES, [a["url"] for c in companies for a in c["articles"] if a["url"]]
+        )
         return {
             "status": "ok" if companies else "error",
             "companies": companies,

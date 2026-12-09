@@ -53,6 +53,7 @@ class CompanyFundamentals:
     source: str
     fetched_at: datetime
     business_summary: str | None = None
+    website: str | None = None
     warnings: tuple[str, ...] = ()
 
 
@@ -203,6 +204,7 @@ class YahooFinanceFundamentalsProvider:
             sector=_optional_text(info.get("sector")),
             industry=_optional_text(info.get("industry")),
             business_summary=_business_summary(info.get("longBusinessSummary")),
+            website=_optional_text(info.get("website")),
             quote_currency=quote_currency,
             financial_currency=financial_currency,
             metrics=MappingProxyType(metrics),

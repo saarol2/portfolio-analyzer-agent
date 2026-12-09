@@ -200,7 +200,7 @@ class RiskToolTests(unittest.TestCase):
 
 
 def peer(ticker, relationship="direct", rationale="Sells similar software."):
-    return {"ticker": ticker, "relationship": relationship, "rationale": rationale}
+    return {"ticker": ticker, "name": f"{ticker} Inc", "relationship": relationship, "rationale": rationale}
 
 
 class ScenarioNotesTests(unittest.TestCase):
@@ -288,8 +288,7 @@ class FinancialToolTests(unittest.TestCase):
         assessment = result["peer_assessments"][0]
         self.assertEqual(assessment["assessed_relationship"], "direct_competitor_candidate")
         self.assertEqual(assessment["yahoo_classification_evidence"], "same_industry")
-        self.assertEqual(result["comparable_metrics"][0]["metric"], "trailing_pe")
-        self.assertEqual(result["comparable_metrics"][0]["subject_period_end"], None)
+        self.assertEqual(set(result["comparison"]["periods"]), {"AAA", "PEER"})
 
     def test_same_sector_peer_is_downgraded_even_if_claimed_direct(self) -> None:
         result = self.compare("AAA", [peer("SAMEIND")])
@@ -306,8 +305,7 @@ class FinancialToolTests(unittest.TestCase):
         rejected = result["rejected_candidates"][0]
         self.assertEqual(rejected["ticker"], "OILCO")
         self.assertIn("different sector", rejected["reason"])
-        self.assertNotIn("OILCO", {c["provider_symbol"] for c in result["companies"]})
-        self.assertTrue(all(m["peer_provider_symbol"] != "OILCO" for m in result["comparable_metrics"]))
+        self.assertNotIn("OILCO", {c["provider_symbol"] for c in result["profiles"]})
 
     def test_rejects_malformed_unsupported_or_unjustified_suggestions(self) -> None:
         cases = {
@@ -329,7 +327,7 @@ class FinancialToolTests(unittest.TestCase):
         rejected = result["rejected_candidates"][0]
         self.assertEqual(rejected["ticker"], "BAD")
         self.assertIn("NOT a verified competitor", rejected["reason"])
-        self.assertNotIn("BAD", {c["provider_symbol"] for c in result["companies"]})
+        self.assertNotIn("BAD", {c["provider_symbol"] for c in result["profiles"]})
 
     def test_subject_must_be_a_portfolio_holding(self) -> None:
         result = self.compare("PEER", [peer("AAA")])

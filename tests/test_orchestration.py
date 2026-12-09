@@ -43,7 +43,7 @@ class AgentTreeTests(unittest.TestCase):
 
     def test_each_specialist_only_has_its_own_tools(self) -> None:
         agents = self.agent_tools()
-        self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "compare_companies"})
+        self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "get_financial_analysis", "compare_companies", "research_financial_development"})
         self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news"})
         self.assertEqual(tool_names(agents["risk_analyst"]), {"get_portfolio_risk", "compare_scenario_risk"})
 
@@ -109,13 +109,27 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.agents_consulted, ["full_portfolio_analysis"])
         used = set(self.pairs(result))
         self.assertTrue({
-            ("financial_analyst", "get_company_fundamentals"),
+            ("financial_analyst", "get_financial_analysis"),
             ("news_analyst", "get_company_news"),
             ("risk_analyst", "get_portfolio_risk"),
         } <= used)
         state = await chat.state()
         for key in (st.FINANCIAL_FINDINGS, st.NEWS_FINDINGS, st.RISK_FINDINGS):
             self.assertIn("answer", state[key])
+
+    async def test_analyze_never_researches_but_why_and_explain_questions_do(self) -> None:
+        for prompt in ("Please analyze my portfolio", "Run a comprehensive analysis of my whole portfolio"):
+            result = await (await self.chat()).ask(prompt)
+            self.assertNotIn("research_financial_development", {t for _, t in self.pairs(result)})
+        for prompt in ("Why did AAA's capital expenditure rise?", "Explain AAA's capital expenditure"):
+            result = await (await self.chat()).ask(prompt)
+            self.assertIn(("financial_analyst", "research_financial_development"), self.pairs(result))
+
+    def test_the_overview_analyst_has_no_research_or_peer_tools(self) -> None:
+        from portfolio_analyzer.agents.pipeline import create_full_analysis
+        parallel = create_full_analysis(ScriptedLlm(), make_data()[0]).sub_agents[0]
+        financial = next(a for a in parallel.sub_agents if a.name == "financial_analyst")
+        self.assertEqual(tool_names(financial), {"get_financial_analysis"})
 
     async def test_general_concept_question_is_answered_without_delegation(self) -> None:
         chat = await self.chat()
@@ -169,7 +183,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
         state = await chat.state()
         self.assertIn("get_portfolio_risk:error", state[st.RISK_FINDINGS])
-        self.assertIn("get_company_fundamentals:ok", state[st.FINANCIAL_FINDINGS])
+        self.assertIn("get_financial_analysis:ok", state[st.FINANCIAL_FINDINGS])
         self.assertIn("get_company_news:ok", state[st.NEWS_FINDINGS])
         self.assertTrue(result.text)
 
@@ -179,7 +193,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
         state = await chat.state()
         self.assertIn("get_portfolio_risk:ok", state[st.RISK_FINDINGS])
-        self.assertIn("get_company_fundamentals:ok", state[st.FINANCIAL_FINDINGS])
+        self.assertIn("get_financial_analysis:ok", state[st.FINANCIAL_FINDINGS])
         self.assertIn("get_company_news:error", state[st.NEWS_FINDINGS])
         self.assertTrue(result.text)
 
@@ -190,7 +204,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         state = await chat.state()
         self.assertIn("could not complete", state[st.NEWS_FINDINGS])
         self.assertIn("get_portfolio_risk:ok", state[st.RISK_FINDINGS])
-        self.assertIn("get_company_fundamentals:ok", state[st.FINANCIAL_FINDINGS])
+        self.assertIn("get_financial_analysis:ok", state[st.FINANCIAL_FINDINGS])
 
     async def test_context_and_cached_data_persist_across_turns(self) -> None:
         chat = await self.chat()
@@ -253,3 +267,86 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SourcePassthroughTests(unittest.IsolatedAsyncioTestCase):
+    setUp = ConversationTests.setUp
+    tearDown = ConversationTests.tearDown
+    chat = ConversationTests.chat
+    pairs = staticmethod(ConversationTests.pairs)
+
+    async def test_research_citations_reach_the_final_answer_even_if_the_model_omits_them(self) -> None:
+        from datetime import date
+        from portfolio_analyzer.data.research import Page, SearchHit
+        from fakes import FakeResearch, NOW
+        url = "https://www.aaa.com/investors/q3-earnings-release"
+        page = Page(url, "AAA Q3 earnings", "Capital expenditures increased due to investments in data centers and technical infrastructure. " * 2, date(2025, 10, 29), NOW)
+        chat = await self.chat(research_client=FakeResearch([SearchHit("Q3", url)], {url: page}))
+
+        result = await chat.ask("Explain AAA's capital expenditure increase")
+
+        self.assertIn(("financial_analyst", "research_financial_development"), self.pairs(result))
+        self.assertIn("Evidence check", result.text)
+        self.assertIn(f"]({url})", result.text)  # clickable, appended by code: the scripted answer has no links
+        self.assertIn("aaa.com", result.text)
+        self.assertIn("2025-10-29", result.text)
+        self.assertEqual(result.unverified_links, [])
+
+    async def test_no_evidence_is_stated_explicitly_not_papered_over(self) -> None:
+        result = await (await self.chat()).ask("Explain AAA's capital expenditure increase")
+        self.assertIn("no relevant source was found", result.text)
+        self.assertIn("UNCONFIRMED", result.text)
+
+    async def test_irrelevant_sources_are_not_appended_and_labels_are_ceilinged(self) -> None:
+        from datetime import date
+        from portfolio_analyzer.data.research import Page, SearchHit
+        from fakes import FakeResearch, NOW
+        good = "https://www.aaa.com/investors/q3-earnings-release"
+        news = "https://news.example/aaa-strategy"
+        client = FakeResearch(
+            [SearchHit("Q3", good), SearchHit("Strategy", news)],
+            {
+                good: Page(good, "AAA Q3 earnings", "AAA capital expenditures increased due to investments in data centers. " * 3, date(2025, 10, 29), NOW),
+                # about capital expenditures, but never mentions the candidate cause and is only news
+                news: Page(news, "AAA strategy", "AAA capital expenditures are a topic analysts like to discuss at length. " * 3, None, NOW),
+            })
+        result = await (await self.chat(research_client=client)).ask("Why did AAA's capital expenditure rise?")
+
+        self.assertIn(good, result.text)
+        self.assertNotIn(news, result.text)  # retrieved, but supports no candidate cause
+        self.assertIn("at most CONFIRMED: data centers", result.text)
+
+    async def test_news_only_mention_is_capped_at_plausible_in_the_final_answer(self) -> None:
+        from portfolio_analyzer.data.research import Page, SearchHit
+        from fakes import FakeResearch, NOW
+        news = "https://news.example/aaa-capex"
+        page = Page(news, "AAA capex", "AAA said capital expenditures rose because of investments in data centers. " * 3, None, NOW)
+        result = await (await self.chat(research_client=FakeResearch([SearchHit("n", news)], {news: page}))).ask("Why did AAA's capital expenditure rise?")
+        self.assertIn("at most PLAUSIBLE: data centers", result.text)
+        self.assertNotIn("CONFIRMED", result.text.replace("UNCONFIRMED", ""))
+
+    async def test_a_source_the_answer_already_links_is_not_repeated(self) -> None:
+        from datetime import date
+        from portfolio_analyzer.data.research import Page, SearchHit
+        from portfolio_analyzer.tools import state as st
+        from fakes import FakeResearch, NOW
+        url = "https://www.aaa.com/investors/q3-earnings-release"
+        page = Page(url, "AAA Q3", "AAA capital expenditures increased due to investments in data centers. " * 3, date(2025, 10, 29), NOW)
+        chat = await self.chat(research_client=FakeResearch([SearchHit("Q3", url)], {url: page}))
+        await chat.ask("Explain AAA's capital expenditure")
+        state = await chat.state()
+        section = st.research_section(f"AAA capex rose [AAA]({url}), 2025-10-29.", state, 0)
+        self.assertIn("at most CONFIRMED: data centers", section)
+        self.assertIn("2025-10-29", section)  # the citation (publisher, date) is always shown
+        self.assertNotIn("Capital expenditures increased", section)  # no excerpt for an already-cited source
+
+    async def test_a_turn_only_lists_its_own_sources(self) -> None:
+        from datetime import date
+        from portfolio_analyzer.data.research import Page, SearchHit
+        from fakes import FakeResearch, NOW
+        url = "https://www.aaa.com/investors/q3-earnings-release"
+        page = Page(url, "AAA Q3 earnings", "Capital expenditures increased due to investments in data centers. " * 3, date(2025, 10, 29), NOW)
+        chat = await self.chat(research_client=FakeResearch([SearchHit("Q3", url)], {url: page}))
+        await chat.ask("Explain AAA's capital expenditure increase")
+        second = await chat.ask("What is the volatility of AAA?")
+        self.assertNotIn("Evidence check", second.text)

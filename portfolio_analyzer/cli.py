@@ -29,8 +29,8 @@ Anything else is sent to the Portfolio Manager, e.g.
 
 ANALYZE_PROMPT = (
     "Run a comprehensive analysis of my whole portfolio: financial position of "
-    "the holdings and their competitors, recent news, and portfolio risk. "
-    "Then present one combined report."
+    "the holdings, recent news, and portfolio risk. "
+    "Then present one concise combined report of about 300-450 words."
 )
 
 LOAD_ERRORS = (PortfolioCsvError, SymbolMapError, YahooSymbolResolutionError, OSError)
@@ -110,6 +110,12 @@ async def run_session(
             continue
         write("")
         show_answer(console, result.text or "(no response)")
+        if result.unverified_links:
+            write(
+                "Warning: these links were not retrieved by any tool and may be wrong: "
+                + ", ".join(result.unverified_links),
+                style="yellow",
+            )
         if show_trace:
             write(format_trace(result), style="dim")
 

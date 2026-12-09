@@ -22,6 +22,8 @@ from portfolio_analyzer.data.market_data import (
     PriceBar,
     PriceHistory,
 )
+from portfolio_analyzer.data.financial_statements import CompanyStatements, StatementsUnavailable
+from portfolio_analyzer.data.research import Page, SearchHit
 from portfolio_analyzer.data.news import CompanyNews, NewsArticle, NewsUnavailable
 
 NOW = datetime(2026, 1, 15, tzinfo=timezone.utc)
@@ -91,8 +93,67 @@ class FakeFundamentals:
             provider_symbol=symbol, company_name=f"{symbol} Inc", sector=SECTORS[symbol],
             industry=INDUSTRIES[symbol], quote_currency="USD", financial_currency="USD",
             metrics=MappingProxyType({"trailing_pe": pe, "net_income_ttm": income}), source="fake", fetched_at=NOW,
-            business_summary="Makes things.",
+            business_summary="Makes things.", website=f"https://www.{symbol.split('.')[0].lower()}.com",
         )
+
+
+QUARTER_ENDS = [date(2024, 12, 31), date(2025, 3, 31), date(2025, 6, 30), date(2025, 9, 30)]
+QUARTER_ENDS_PRIOR = [date(2023, 12, 31), date(2024, 3, 31), date(2024, 6, 30), date(2024, 9, 30)]
+
+
+class FakeStatements:
+    """Synthetic statements: revenue 400/yr growing 10%, 25% operating margin."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.unavailable: set[str] = set()
+
+    def get_company_statements(self, symbol):
+        self.calls.append(symbol)
+        if symbol not in SECTORS or symbol in self.unavailable:
+            raise StatementsUnavailable(f"No statements for {symbol}.")
+        quarters = QUARTER_ENDS_PRIOR + QUARTER_ENDS
+        quarterly = {
+            "Total Revenue": {d: 100.0 + 2 * i for i, d in enumerate(quarters)},
+            "Operating Income": {d: 25.0 for d in quarters},
+            "Net Income": {d: 20.0 for d in quarters},
+            "Operating Cash Flow": {d: 30.0 for d in quarters},
+            "Capital Expenditure": {d: -10.0 for d in quarters},
+            "Total Debt": {d: 100.0 for d in quarters},
+            "Cash And Cash Equivalents": {d: 60.0 for d in quarters},
+            "Stockholders Equity": {d: 200.0 for d in quarters},
+        }
+        annual = {
+            "Total Revenue": {date(2024, 12, 31): 400.0, date(2023, 12, 31): 364.0},
+            "Operating Income": {date(2024, 12, 31): 100.0, date(2023, 12, 31): 90.0},
+            "Net Income": {date(2024, 12, 31): 80.0, date(2023, 12, 31): 72.0},
+            "Operating Cash Flow": {date(2024, 12, 31): 120.0},
+            "Capital Expenditure": {date(2024, 12, 31): -40.0},
+            "Stockholders Equity": {date(2024, 12, 31): 200.0, date(2023, 12, 31): 180.0},
+        }
+        return CompanyStatements(symbol, annual, quarterly, "fake", NOW)
+
+
+class FakeResearch:
+    """Scripted search/fetch so research tests never touch the network."""
+
+    def __init__(self, hits=(), pages=None, search_error=None) -> None:
+        self.hits = list(hits)
+        self.pages = pages or {}
+        self.search_error = search_error
+        self.queries: list[str] = []
+
+    def search(self, query, *, max_results=8):
+        self.queries.append(query)
+        if self.search_error:
+            raise self.search_error
+        return self.hits
+
+    def fetch(self, url):
+        if url not in self.pages:
+            from portfolio_analyzer.data.research import ResearchError
+            raise ResearchError(f"cannot fetch {url}")
+        return self.pages[url]
 
 
 class FakeNews:
@@ -117,6 +178,8 @@ def make_data(
     *, news_fails: bool = False, sparse_news: bool = False, **kwargs
 ) -> tuple[MarketDataService, FakePrices, FakeFundamentals, FakeNews]:
     prices, fundamentals, news = FakePrices(), FakeFundamentals(), FakeNews(news_fails, sparse_news)
+    kwargs.setdefault("statements_provider", FakeStatements())
+    kwargs.setdefault("research_client", FakeResearch())
     service = MarketDataService(
         price_provider=prices, fx_provider=prices,
         fundamentals_provider=fundamentals, news_provider=news, **kwargs,
@@ -152,7 +215,7 @@ class ScriptedLlm(BaseLlm):
         if role in self.fail_roles:
             raise RuntimeError(f"{role} model unavailable")
         text, done = self._last_user_text_and_progress(llm_request.contents)
-        step = self._plan(role, text.lower())
+        step = self._plan(role, text.lower(), system)
         if done < len(step):
             name, args = step[done]
             part = types.Part.from_function_call(name=name, args=args)
@@ -185,7 +248,7 @@ class ScriptedLlm(BaseLlm):
         ]
 
     @staticmethod
-    def _plan(role: str, text: str) -> list[tuple[str, dict]]:
+    def _plan(role: str, text: str, system_text: str = "") -> list[tuple[str, dict]]:
         request = {"request": text}
         if role == "Portfolio Manager":
             if "halve" in text:
@@ -196,6 +259,8 @@ class ScriptedLlm(BaseLlm):
                 return [("refresh_market_data", {}), ("risk_analyst", request)]
             if "comprehensive" in text or "analyze" in text:
                 return [("full_portfolio_analysis", request)]
+            if "explain" in text or "why" in text:
+                return [("financial_analyst", request)]
             if "competitor" in text or "compare" in text:
                 return [("financial_analyst", request)]
             if "news" in text:
@@ -208,8 +273,13 @@ class ScriptedLlm(BaseLlm):
                 return [("compare_scenario_risk", {"scenario_id": "s1"})]
             return [("get_portfolio_risk", {"scenario_id": ""})]
         if role == "Financial Analyst":
+            if "producing one section of a concise" in system_text:
+                return [("get_financial_analysis", {"symbols": [], "detail": "summary"})]
+            if "explain" in text or "why" in text:
+                return [("research_financial_development", {
+                    "symbol": "AAA", "topic": "capital expenditures", "candidate_causes": ["data centers"]})]
             if "competitor" in text or "compare" in text:
-                peers = [{"ticker": "PEER", "relationship": "direct", "rationale": "Same software products."}]
+                peers = [{"ticker": "PEER", "name": "PEER Inc", "relationship": "direct", "rationale": "Same software products."}]
                 return [("compare_companies", {"subject": "AAA", "peers": peers})]
             return [("get_company_fundamentals", {"symbols": []})]
         if role == "News Analyst":
