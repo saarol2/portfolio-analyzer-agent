@@ -24,7 +24,7 @@ def create_lehmus_model() -> LiteLlm:
         model=model_name,
         api_base=base_url,
         api_key=api_key,
-        timeout=30,
+        timeout=90,
         num_retries=0,
     )
 

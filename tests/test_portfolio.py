@@ -3,7 +3,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
-from portfolio_analyzer import (
+from portfolio_analyzer.portfolio import (
     PortfolioCsvError,
     load_portfolio_csv,
     parse_portfolio_csv,
@@ -16,7 +16,7 @@ class PortfolioCsvTests(unittest.TestCase):
 
         portfolio = load_portfolio_csv(sample_path)
 
-        self.assertEqual(len(portfolio.holdings), 6)
+        self.assertEqual(len(portfolio.holdings), 7)
         self.assertEqual(portfolio.holdings[0].symbol, "ATCO-B")
         self.assertEqual(portfolio.holdings[0].quantity, Decimal("50"))
         self.assertEqual(
