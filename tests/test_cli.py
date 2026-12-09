@@ -1,9 +1,12 @@
+import io
 import tempfile
 import unittest
 from pathlib import Path
 
+from rich.console import Console
+
 from portfolio_analyzer.app import PortfolioChat
-from portfolio_analyzer.cli import run_session
+from portfolio_analyzer.cli import run_session, show_answer
 
 from fakes import CSV, ScriptedLlm, make_data
 
@@ -17,10 +20,11 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         self.dir.cleanup()
 
-    async def run_lines(self, lines, csv=None, trace=False):
+    async def run_lines(self, lines, csv=None, trace=False, terminal=False):
         data, *_ = make_data()
         chat = PortfolioChat(model=ScriptedLlm(), data=data)
-        feed, out = iter(lines), []
+        feed, buffer = iter(lines), io.StringIO()
+        console = Console(file=buffer, force_terminal=terminal, width=300, color_system=None)
 
         def read(_prompt):
             try:
@@ -30,9 +34,9 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
 
         code = await run_session(
             chat, csv or self.csv, base_currency="EUR", symbol_map=None, show_trace=trace,
-            read=read, write=out.append,
+            console=console, read=read,
         )
-        return code, "\n".join(out)
+        return code, buffer.getvalue()
 
     async def test_question_then_exit(self) -> None:
         code, output = await self.run_lines(["What is the volatility of AAA?", "/exit"])
@@ -57,6 +61,42 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
         code, output = await self.run_lines([], csv="missing.csv")
         self.assertEqual(code, 2)
         self.assertIn("Could not load portfolio", output)
+
+    async def test_piped_output_is_plain_text_without_escape_codes_or_panels(self) -> None:
+        _, output = await self.run_lines(["What is the volatility of AAA?", "/exit"])
+        self.assertNotIn("\x1b", output)
+        self.assertNotIn("╭", output)
+        self.assertIn("Portfolio Manager answer", output)
+
+    async def test_piped_output_is_not_hard_wrapped(self) -> None:
+        buffer = io.StringIO()
+        console = Console(file=buffer, force_terminal=False, width=40)
+        row = "| " + "x" * 30 + " | " + "y" * 30 + " |"
+
+        show_answer(console, row)
+
+        self.assertEqual(buffer.getvalue().strip(), row)
+
+    async def test_terminal_output_renders_the_answer_as_a_markdown_panel(self) -> None:
+        buffer = io.StringIO()
+        console = Console(file=buffer, force_terminal=True, width=60, color_system=None)
+
+        show_answer(console, "# Title\n\nSome **bold** text and a [link](https://example.test).\n\n| a | b |\n|---|---|\n| 1 | 2 |")
+
+        out = buffer.getvalue()
+        self.assertIn("Portfolio Manager", out)  # panel title
+        self.assertIn("bold", out)
+        self.assertNotIn("**", out)
+        self.assertNotIn("|---|", out)  # table is drawn, not echoed raw
+
+    async def test_session_works_on_a_terminal_console_with_spinner(self) -> None:
+        code, output = await self.run_lines(["/analyze", "/exit"], trace=True, terminal=True)
+        self.assertEqual(code, 0)
+        self.assertIn("full_portfolio_analysis", output)
+
+    async def test_text_in_brackets_is_not_treated_as_rich_markup(self) -> None:
+        _, output = await self.run_lines(["/new [red]x.csv", "/exit"])
+        self.assertIn("[red]x.csv", output)
 
     async def test_end_of_input_exits_cleanly(self) -> None:
         code, _ = await self.run_lines([])

@@ -20,6 +20,10 @@ GOOGL,NASDAQ,5,175.00,USD
 ATCO-A,SFB,20,145.00,SEK
 ```
 
+Answers are rendered with [Rich](https://github.com/Textualize/rich) (Markdown, tables, links, a
+spinner) when run in a terminal; when output is piped or redirected they are printed as plain
+Markdown text with no colour codes.
+
 In the chat: `/analyze` (full analysis), `/new [csv]` (fresh conversation, optionally another
 portfolio), `/trace` (show which agents and tools ran), `/help`, `/exit`. Anything else is a
 question for the Portfolio Manager, e.g. "Why is Novo Nordisk risky?", "How does it compare

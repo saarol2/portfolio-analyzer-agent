@@ -5,6 +5,10 @@ import asyncio
 from pathlib import Path
 from typing import Callable, Sequence
 
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+
 from .app import PortfolioChat, TurnResult
 from .data.portfolio import PortfolioCsvError
 from .data.symbols import SymbolMapError, YahooSymbolResolutionError
@@ -32,6 +36,14 @@ ANALYZE_PROMPT = (
 LOAD_ERRORS = (PortfolioCsvError, SymbolMapError, YahooSymbolResolutionError, OSError)
 
 
+def show_answer(console: Console, text: str) -> None:
+    """Markdown in a panel on a terminal; the raw text when piped or redirected."""
+    if console.is_terminal:
+        console.print(Panel(Markdown(text), title="Portfolio Manager", border_style="green"))
+    else:
+        console.print(text, markup=False, highlight=False, soft_wrap=True)
+
+
 def format_trace(result: TurnResult) -> str:
     lines = ["  [trace]"]
     for call in result.calls:
@@ -46,13 +58,19 @@ async def run_session(
     base_currency: str,
     symbol_map: str | None,
     show_trace: bool,
-    read: Callable[[str], str] = input,
-    write: Callable[[str], None] = print,
+    console: Console | None = None,
+    read: Callable[[str], str] | None = None,
 ) -> int:
+    console = console or Console()
+    read = read or (lambda prompt: console.input(f"[bold cyan]{prompt}[/]"))
+
+    def write(text: str, *, style: str | None = None) -> None:
+        console.print(text, style=style, markup=False, highlight=False, soft_wrap=True)
+
     try:
         await chat.start(csv_path, base_currency=base_currency, symbol_map=symbol_map)
     except LOAD_ERRORS as error:
-        write(f"Could not load portfolio: {error}")
+        write(f"Could not load portfolio: {error}", style="red")
         return 2
     write(f"Loaded {csv_path}. Type /analyze for a full analysis, /help for commands.")
 
@@ -78,21 +96,22 @@ async def run_session(
             try:
                 await chat.start(path, base_currency=base_currency, symbol_map=symbol_map)
             except LOAD_ERRORS as error:
-                write(f"Could not load portfolio: {error}. Keeping the current conversation.")
+                write(f"Could not load portfolio: {error}. Keeping the current conversation.", style="red")
                 continue
             csv_path = path
             write(f"New conversation started with {csv_path}.")
             continue
         prompt = ANALYZE_PROMPT if command == "/analyze" else line
-        write("Working...")
         try:
-            result = await chat.ask(prompt)
+            with console.status("Working...", spinner="dots"):
+                result = await chat.ask(prompt)
         except Exception as error:  # keep the conversation alive after a failed turn
-            write(f"The request failed ({type(error).__name__}: {error}). Please try again.")
+            write(f"The request failed ({type(error).__name__}: {error}). Please try again.", style="red")
             continue
-        write(f"\n{result.text or '(no response)'}")
+        write("")
+        show_answer(console, result.text or "(no response)")
         if show_trace:
-            write(format_trace(result))
+            write(format_trace(result), style="dim")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
