@@ -1,0 +1,6 @@
+google-adk>=2.0.0,<3.0.0
+litellm>=1.84.0
+numpy>=2.0.2
+pandas>=2.0
+python-dotenv>=1.0
+yfinance>=0.2.54
