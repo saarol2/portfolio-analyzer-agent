@@ -70,6 +70,25 @@ class HoldingCorrelation:
 
 
 @dataclass(frozen=True)
+class RiskContribution:
+    """One holding's share of total portfolio risk, from the covariance of daily returns.
+
+    contribution_to_volatility_percent adds up to the portfolio's annualized volatility;
+    contribution_percent adds up to 100. A holding can contribute little even when its
+    own volatility is high (low weight or low correlation with the rest), or a lot when
+    it is large and moves with the rest of the portfolio."""
+
+    symbol: str
+    exchange: str
+    weight_percent: float
+    standalone_volatility_percent: float
+    contribution_to_volatility_percent: float
+    contribution_percent: float
+    correlation_with_portfolio: float | None
+    beta_to_portfolio: float
+
+
+@dataclass(frozen=True)
 class PortfolioRisk:
     base_currency: str
     methodology: str
@@ -81,6 +100,8 @@ class PortfolioRisk:
     holdings: tuple[HoldingRisk, ...]
     correlations: tuple[HoldingCorrelation, ...]
     warnings: tuple[str, ...]
+    contributions: tuple[RiskContribution, ...] = ()
+    contribution_dates: tuple[date | None, date | None] = (None, None)
 
 
 class PortfolioAnalyticsError(ValueError):
@@ -93,8 +114,13 @@ def calculate_valuation(
     fx_rates_to_base: Mapping[str, FXRate],
     *,
     base_currency: str,
+    price_changes_percent: Mapping[str, Decimal] | None = None,
 ) -> PortfolioValuation:
-    """Value current holdings using each history's latest daily close."""
+    """Value current holdings using each history's latest daily close.
+
+    ``price_changes_percent`` (symbol -> percent) applies a hypothetical instantaneous
+    price move to the latest close. It changes values and weights only; history is untouched."""
+    shocks = {k.casefold(): v for k, v in (price_changes_percent or {}).items()}
     normalized_base = _normalize_currency(base_currency)
     required_keys = {_holding_key(holding) for holding in portfolio.holdings}
     missing_histories = sorted(required_keys - price_histories.keys())
@@ -130,6 +156,11 @@ def calculate_valuation(
             history.latest.close,
             name=f"Latest close for {holding.symbol}",
         )
+        if holding.symbol.casefold() in shocks:
+            latest_close = _positive_decimal(
+                latest_close * (Decimal(100) + Decimal(str(shocks[holding.symbol.casefold()]))) / Decimal(100),
+                name=f"Assumed price for {holding.symbol}",
+            )
         market_value_local = latest_close * holding.quantity
         cost_basis_local = holding.average_cost_per_share * holding.quantity
         unrealized_gain_local = market_value_local - cost_basis_local
@@ -308,6 +339,7 @@ def calculate_risk(
         )
 
     correlations = _calculate_correlations(holdings_by_key, risk_prices)
+    contributions = _risk_contributions(holdings_by_key, valuations_by_key, valuation, risk_prices, sorted_dates, holding_risks)
     return PortfolioRisk(
         base_currency=base_currency,
         methodology=(
@@ -322,7 +354,54 @@ def calculate_risk(
         holdings=tuple(holding_risks),
         correlations=correlations,
         warnings=tuple(warnings),
+        contributions=contributions,
+        contribution_dates=(sorted_dates[0], sorted_dates[-1]) if len(sorted_dates) >= 2 else (None, None),
     )
+
+
+def _risk_contributions(
+    holdings: Mapping[HoldingKey, PortfolioHolding],
+    valuations: Mapping[HoldingKey, HoldingValuation],
+    valuation: PortfolioValuation,
+    prices: Mapping[HoldingKey, Mapping[date, float]],
+    shared_dates: list[date],
+    holding_risks: list[HoldingRisk],
+) -> tuple[RiskContribution, ...]:
+    """Each holding's contribution to portfolio variance (Euler allocation): w_i * (Sigma w)_i.
+
+    Uses the covariance of daily returns over the dates every holding shares, so it
+    accounts for correlations. Returns () if there is too little shared history."""
+    if len(shared_dates) < 3:
+        return ()
+    keys = list(holdings)
+    returns = np.array([
+        [prices[key][current] / prices[key][previous] - 1 for key in keys]
+        for previous, current in zip(shared_dates, shared_dates[1:])
+    ])
+    weights = np.array([float(valuations[key].market_value_base / valuation.total_market_value_base) for key in keys])
+    covariance = np.atleast_2d(np.cov(returns, rowvar=False, ddof=1))
+    variance = float(weights @ covariance @ weights)
+    if not isfinite(variance) or variance <= 0:
+        return ()
+    marginal = covariance @ weights  # covariance of each holding with the portfolio
+    sigma = sqrt(variance)
+    annual = sqrt(ANNUAL_TRADING_DAYS) * 100
+    standalone = {(r.symbol, r.exchange): r.annualized_volatility_percent for r in holding_risks}
+    result = []
+    for index, key in enumerate(keys):
+        own = sqrt(float(covariance[index, index]))
+        share = float(weights[index] * marginal[index])
+        result.append(RiskContribution(
+            symbol=holdings[key].symbol,
+            exchange=holdings[key].exchange,
+            weight_percent=float(weights[index] * 100),
+            standalone_volatility_percent=standalone[key] if standalone[key] is not None else own * annual,
+            contribution_to_volatility_percent=share / sigma * annual,
+            contribution_percent=share / variance * 100,
+            correlation_with_portfolio=float(marginal[index] / (own * sigma)) if own > 0 else None,
+            beta_to_portfolio=float(marginal[index] / variance),
+        ))
+    return tuple(sorted(result, key=lambda c: -c.contribution_percent))
 
 
 def _calculate_correlations(
@@ -416,7 +495,9 @@ def _positive_float(value: FXRate, *, name: str) -> float:
 
 
 def calculate_analysis(
-    portfolio: Portfolio, snapshot: AnalysisSnapshot
+    portfolio: Portfolio,
+    snapshot: AnalysisSnapshot,
+    price_changes_percent: Mapping[str, Decimal] | None = None,
 ) -> tuple[PortfolioValuation, PortfolioRisk]:
     """Value and risk-score any portfolio (original or hypothetical) using the
     snapshot's price and FX data. The snapshot itself is never modified."""
@@ -425,6 +506,7 @@ def calculate_analysis(
         snapshot.price_histories,
         snapshot.current_fx_rates_to_base,
         base_currency=snapshot.base_currency,
+        price_changes_percent=price_changes_percent,
     )
     risk = calculate_risk(
         portfolio,

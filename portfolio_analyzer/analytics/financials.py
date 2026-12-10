@@ -11,6 +11,7 @@ Financial companies (banks, insurers) get a different metric set: debt, EBITDA
 and free-cash-flow measures are not meaningful for them.
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Mapping, Sequence
@@ -90,6 +91,9 @@ class FinancialAnalysis:
     non_operating: dict[str, object] | None = None
     flags: list[Flag] = field(default_factory=list)
     developments: list[Development] = field(default_factory=list)
+    profit_bridge: dict[str, object] | None = None
+    cash_flow_context: dict[str, object] | None = None
+    comparability_notes: list[str] = field(default_factory=list)
 
     def figure(self, name: str) -> Figure | None:
         return next((f for group in self.groups.values() for f in group if f.name == name), None)
@@ -102,7 +106,7 @@ def format_amount(value: float, currency: str | None) -> str:
     for limit, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
         if abs(value) >= limit:
             return f"{'-' if value < 0 else ''}{code} {abs(value) / limit:,.1f}{suffix}"
-    return f"{code} {value:,.0f}"
+    return f"{'-' if value < 0 else ''}{code} {abs(value):,.0f}"
 
 
 def _pick(rows: Mapping[str, Series], aliases: Sequence[str]) -> Series:
@@ -125,6 +129,22 @@ def _ttm(series: Series) -> tuple[date, float] | None:
         if not 60 <= (newer - older).days <= 125:
             return None
     return latest[0][0], sum(value for _, value in latest)
+
+
+def _ttm_prior(series: Series) -> tuple[date, float] | None:
+    """Sum of the four quarters before the latest TTM (the previous-year TTM).
+
+    Needs eight consecutive quarters, with the fifth ending about a year before
+    the first; otherwise there is no comparable prior period and None is returned."""
+    latest = _recent(series, 8)
+    if len(latest) < 8:
+        return None
+    for (newer, _), (older, _) in zip(latest, latest[1:]):
+        if not 60 <= (newer - older).days <= 125:
+            return None
+    if abs((latest[0][0] - latest[4][0]).days - 365) > 20:
+        return None
+    return latest[4][0], sum(value for _, value in latest[4:])
 
 
 def _balance(quarterly: Series, annual: Series) -> tuple[date, float] | None:
@@ -160,9 +180,11 @@ class _Builder:
         self.analysis = analysis
 
     def add(self, group: str, name: str, value: float | None, unit: str, basis: str,
-            note: str | None = None, currency: str | None = None) -> None:
+            note: str | None = None, currency: str | None = None, optional: bool = False) -> None:
         if value is None:
-            self.analysis.unavailable.append(name)
+            # Optional figures (comparable-period growth) are explained by period_comparability_notes.
+            if not optional:
+                self.analysis.unavailable.append(name)
             return
         if unit == "percent":
             display = f"{value * 100:.1f}%"
@@ -337,6 +359,42 @@ def analyze_financials(
                       note="approximation from Yahoo data, not the bank's reported ROTCE")
         analysis.unavailable.extend(["cet1_ratio", "net_interest_margin", "reported_rotce"])
 
+    # ---- comparable-period growth ------------------------------------------
+    # A fiscal year is never compared with a TTM period: growth is TTM vs the
+    # previous-year TTM, or fiscal year vs the previous fiscal year.
+    opt = lambda *args, **kw: build.add(*args, optional=True, **kw)  # noqa: E731
+    rev_prior, income_prior, op_prior = _ttm_prior(revenue_q), _ttm_prior(income_q), _ttm_prior(op_q)
+    ocf_prior, capex_prior = _ttm_prior(ocf_q), _ttm_prior(capex_q)
+    fcf_prior = ocf_prior[1] - abs(capex_prior[1]) if ocf_prior and capex_prior else None
+    prior_end = (rev_prior or income_prior or (None,))[0]
+    prior_basis = f"{ttm_basis} vs the previous-year TTM ending {prior_end}"
+    opt("growth", "revenue_growth_ttm_yoy", _growth(revenue_ttm[1] if revenue_ttm else None, rev_prior[1] if rev_prior else None), "percent", prior_basis)
+    opt("growth", "net_income_growth_ttm_yoy", _growth(income_ttm[1] if income_ttm else None, income_prior[1] if income_prior else None), "percent", prior_basis)
+    op1 = fy_value(op_a, 1)
+    ocf1, capex1 = fy_value(ocf_a, 1), fy_value(capex_a, 1)
+    fcf_fy_prior = ocf1[1] - abs(capex1[1]) if ocf1 and capex1 and ocf1[0] == capex1[0] else None
+    fy_vs = lambda d: f"{fy_basis(d[0])} vs prior fiscal year" if d else ""  # noqa: E731
+    if not financial:
+        opt("growth", "operating_income_growth_ttm_yoy", _growth(op_ttm[1] if op_ttm else None, op_prior[1] if op_prior else None), "percent", prior_basis)
+        opt("growth", "operating_income_growth_fy", _growth(op0[1] if op0 else None, op1[1] if op1 else None), "percent", fy_vs(op0))
+        opt("growth", "operating_cash_flow_growth_ttm_yoy", _growth(ocf_ttm[1] if ocf_ttm else None, ocf_prior[1] if ocf_prior else None), "percent", prior_basis)
+        opt("growth", "operating_cash_flow_growth_fy", _growth(ocf0[1] if ocf0 else None, ocf1[1] if ocf1 else None), "percent", fy_vs(ocf0))
+        opt("growth", "capital_expenditure_growth_ttm_yoy", _growth(abs(capex_ttm[1]) if capex_ttm else None, abs(capex_prior[1]) if capex_prior else None), "percent", prior_basis)
+        opt("growth", "capital_expenditure_growth_fy", _growth(abs(capex0[1]) if capex0 else None, abs(capex1[1]) if capex1 else None), "percent", fy_vs(capex0))
+        opt("growth", "free_cash_flow_growth_ttm_yoy", _growth(fcf_ttm, fcf_prior), "percent", prior_basis,
+                  note="not meaningful when the earlier period's free cash flow is zero or negative")
+        opt("growth", "free_cash_flow_growth_fy", _growth(fcf_fy, fcf_fy_prior), "percent", fy_vs(ocf0),
+                  note="not meaningful when the earlier period's free cash flow is zero or negative")
+    if ttm_end and not rev_prior and not income_prior:
+        analysis.comparability_notes.append(
+            "Growth versus the previous-year TTM is unavailable: Yahoo Finance returned fewer than eight consecutive "
+            "quarters. Only fiscal-year vs prior-fiscal-year growth is shown; never compare a fiscal-year figure with a "
+            "TTM figure to derive growth, and do not present the gap between them as growth.")
+    analysis.comparability_notes.append(
+        "Each growth figure names both periods. TTM levels (last four quarters) overlap with the latest fiscal year, so a "
+        "TTM-vs-fiscal-year difference is not a growth rate.")
+    analysis.profit_bridge = _profit_bridge(statements, currency, financial, ttm_end)
+
     # ---- valuation --------------------------------------------------------
     metrics = fundamentals.metrics
     market_cap = float(metrics["market_cap"].value) if "market_cap" in metrics and metrics["market_cap"].value is not None else None
@@ -403,6 +461,13 @@ def analyze_financials(
                           f"market cap / (net income - after-tax non-operating income), {ttm_basis}",
                           note=f"approximation; tax rate {rate * 100:.1f}%; compare with the reported trailing P/E, which includes the gains")
 
+    # ---- cash flow interpretation facts -----------------------------------
+    if not financial and (ocf_ttm or ocf0):
+        analysis.cash_flow_context = _cash_flow_context(
+            analysis, statements, currency, ttm_basis,
+            ocf=ocf_ttm[1] if ocf_ttm else None, capex=abs(capex_ttm[1]) if capex_ttm else None,
+            fcf=fcf_ttm, revenue=revenue_ttm[1] if revenue_ttm else None, income=income_ttm[1] if income_ttm else None)
+
     # ---- multi-year table ---------------------------------------------------
     _history_table(analysis, annual, quarterly, revenue_a, income_a, op_a, ocf_a, capex_a, ttm_end,
                    revenue_ttm, income_ttm, op_ttm, fcf_ttm, capex_ttm, financial, currency)
@@ -427,8 +492,14 @@ def analyze_financials(
         revenue=revenue_ttm, income=income_ttm, fcf=fcf_ttm, ocf=ocf_ttm, net_margin=net_margin_ttm,
         currency_ok=currency_ok, revenue_basis_mismatch=revenue_basis_mismatch,
         fy_revenue=last_fy_revenue[0] if last_fy_revenue else None))
-    _developments(analysis, fcf_ttm=fcf_ttm, fcf_fy=fcf_fy, capex_ttm=capex_ttm, capex0=capex0,
-                  op_margin_ttm=op_margin_ttm, op_margin_fy=op_margin_fy, financial=financial, ocf_ttm=ocf_ttm)
+    rev1 = fy_value(revenue_a, 1)
+    op_margin_prior = _ratio(op_prior[1], rev_prior[1]) if op_prior and rev_prior else None
+    op_margin_fy_prior = _ratio(op1[1], rev1[1]) if op1 and rev1 and op1[0] == rev1[0] else None
+    _developments(analysis, fcf_ttm=fcf_ttm, fcf_prior=fcf_prior, fcf_fy=fcf_fy, fcf_fy_prior=fcf_fy_prior,
+                  capex_ttm=capex_ttm, capex_prior=capex_prior, capex0=capex0, capex1=capex1,
+                  op_margin_ttm=op_margin_ttm, op_margin_prior=op_margin_prior,
+                  op_margin_fy=op_margin_fy, op_margin_fy_prior=op_margin_fy_prior,
+                  ttm_prior_end=prior_end, financial=financial, ocf_ttm=ocf_ttm)
     return analysis
 
 
@@ -513,31 +584,54 @@ def _ttm_of(statements: CompanyStatements, label: str) -> float | None:
 
 
 def _developments(
-    analysis: FinancialAnalysis, *, fcf_ttm, fcf_fy, capex_ttm, capex0, op_margin_ttm, op_margin_fy, financial, ocf_ttm=None,
+    analysis: FinancialAnalysis, *, fcf_ttm, fcf_prior, fcf_fy, fcf_fy_prior, capex_ttm, capex_prior, capex0, capex1,
+    op_margin_ttm, op_margin_prior, op_margin_fy, op_margin_fy_prior, ttm_prior_end, financial, ocf_ttm=None,
 ) -> None:
+    """Notable changes, always measured between comparable periods (TTM vs previous-year
+    TTM, or fiscal year vs previous fiscal year), never fiscal year vs TTM."""
     out, currency = analysis.developments, analysis.currency
+    ttm_label = f"last four quarters, TTM ending {analysis.ttm_end}"
+    prior_label = f"previous-year TTM ending {ttm_prior_end}"
+    fy_label = f"fiscal year ending {analysis.fiscal_year_end}"
     if not financial:
-        if fcf_ttm is not None and fcf_fy is not None and (fcf_ttm < 0 <= fcf_fy or (fcf_fy > 0 and fcf_ttm < 0.5 * fcf_fy)):
-            out.append(Development(
-                "free_cash_flow_deterioration",
-                f"Free cash flow fell from {format_amount(fcf_fy, currency)} (last fiscal year) to {format_amount(fcf_ttm, currency)} (last four quarters).",
-                "capital expenditures and free cash flow",
-                ("capital expenditures", "data centers", "AI infrastructure", "working capital", "tax payments", "acquisitions")))
-        if capex_ttm and capex0 and abs(capex0[1]) > 0 and abs(capex_ttm[1]) > CAPEX_SURGE * abs(capex0[1]):
-            out.append(Development(
-                "capital_expenditure_surge",
-                f"Capital expenditure rose to {format_amount(abs(capex_ttm[1]), currency)} over the last four quarters from {format_amount(abs(capex0[1]), currency)} in the last fiscal year.",
-                "capital expenditure increase and investment plans",
-                ("capacity expansion", "data centers", "new facilities", "acquisitions", "technology investment")))
+        for now, before, now_label, before_label in (
+            (fcf_ttm, fcf_prior, ttm_label, prior_label),
+            (fcf_fy, fcf_fy_prior, fy_label, "prior fiscal year"),
+        ):
+            if now is not None and before is not None and (now < 0 <= before or (before > 0 and now < 0.5 * before)):
+                out.append(Development(
+                    "free_cash_flow_deterioration",
+                    f"Free cash flow fell from {format_amount(before, currency)} ({before_label}) to {format_amount(now, currency)} ({now_label}).",
+                    "capital expenditures and free cash flow",
+                    ("capital expenditures", "data centers", "AI infrastructure", "working capital", "tax payments", "acquisitions"),
+                    research_period=f"full year {analysis.fiscal_year_end.year}" if now_label == fy_label and analysis.fiscal_year_end else ""))
+                break
+        for now, before, now_label, before_label in (
+            (capex_ttm and abs(capex_ttm[1]), capex_prior and abs(capex_prior[1]), ttm_label, prior_label),
+            (capex0 and abs(capex0[1]), capex1 and abs(capex1[1]), fy_label, "prior fiscal year"),
+        ):
+            if now and before and now > CAPEX_SURGE * before:
+                out.append(Development(
+                    "capital_expenditure_surge",
+                    f"Capital expenditure rose to {format_amount(now, currency)} ({now_label}) from {format_amount(before, currency)} ({before_label}).",
+                    "capital expenditure increase and investment plans",
+                    ("capacity expansion", "data centers", "new facilities", "acquisitions", "technology investment"),
+                    research_period=f"full year {analysis.fiscal_year_end.year}" if now_label == fy_label and analysis.fiscal_year_end else ""))
+                break
         figure = analysis.figure("net_debt_to_ebitda_ttm")
         if figure and figure.value is not None and figure.value > LEVERAGE_HIGH:
             out.append(Development("high_leverage", f"Net debt is {figure.display} EBITDA.", "debt and leverage",
                                    ("acquisitions", "share buybacks", "capital expenditure", "refinancing")))
-        if op_margin_ttm is not None and op_margin_fy is not None and abs(op_margin_ttm - op_margin_fy) >= MARGIN_SHIFT:
-            out.append(Development(
-                "operating_margin_shift",
-                f"Operating margin moved from {op_margin_fy * 100:.1f}% (last fiscal year) to {op_margin_ttm * 100:.1f}% (last four quarters).",
-                "operating margin change", ("pricing", "cost inflation", "product mix", "restructuring", "currency effects")))
+        for now, before, now_label, before_label in (
+            (op_margin_ttm, op_margin_prior, ttm_label, prior_label),
+            (op_margin_fy, op_margin_fy_prior, fy_label, "prior fiscal year"),
+        ):
+            if now is not None and before is not None and abs(now - before) >= MARGIN_SHIFT:
+                out.append(Development(
+                    "operating_margin_shift",
+                    f"Operating margin moved from {before * 100:.1f}% ({before_label}) to {now * 100:.1f}% ({now_label}).",
+                    "operating margin change", ("pricing", "cost inflation", "product mix", "restructuring", "currency effects")))
+                break
         if capex_ttm and ocf_ttm and ocf_ttm[1] > 0 and abs(capex_ttm[1]) / ocf_ttm[1] >= CAPEX_OCF_HIGH \
                 and not any(d.code == "capital_expenditure_surge" for d in out):
             out.append(Development(
@@ -587,6 +681,189 @@ def _developments(
             ("gains on equity securities", "investment revaluation", "sale of investments", "one-off items")))
 
 
+BRIDGE_NOTE = (
+    "This bridge is arithmetic on Yahoo statement lines. It shows WHERE a change in net income arises (operating "
+    "income, items below operating income, tax, minority/discontinued items) but not WHY; causes need company "
+    "disclosures. Do not call a decline operational or non-operational beyond what these figures show."
+)
+
+
+def _profit_bridge(
+    statements: CompanyStatements, currency: str | None, financial: bool, ttm_end: date | None
+) -> dict[str, object] | None:
+    """Where did the change in net income come from? Compares TTM with the previous-year TTM and the
+    latest fiscal year with the previous one, so periods are always like for like."""
+    annual, quarterly = statements.annual, statements.quarterly
+    lines = (
+        ("revenue", REVENUE), ("gross_profit", ("Gross Profit",)), ("operating_income", ("Operating Income",)),
+        ("interest_expense", ("Interest Expense",)), ("other_income_expense", ("Other Income Expense",)),
+        ("unusual_items", ("Total Unusual Items",)), ("pretax_income", ("Pretax Income",)),
+        ("tax_provision", ("Tax Provision",)), ("net_income", NET_INCOME),
+        ("selling_general_administration", ("Selling General And Administration",)),
+        ("research_and_development", ("Research And Development",)),
+        ("depreciation_and_amortization", ("Depreciation And Amortization",)),
+    )
+
+    def ttm_pair(aliases):
+        series = _pick(quarterly, aliases)
+        return _ttm(series), _ttm_prior(series)
+
+    def fy_pair(aliases):
+        series = _pick(annual, aliases)
+        items = _recent(series, 2)
+        return (items[0] if items else None), (items[1] if len(items) > 1 else None)
+
+    comparisons = []
+    for label, getter, now_name, before_name in (
+        ("TTM vs previous-year TTM", ttm_pair, "TTM ending", "TTM ending"),
+        ("fiscal year vs previous fiscal year", fy_pair, "fiscal year ending", "fiscal year ending"),
+    ):
+        pairs = {name: getter(aliases) for name, aliases in lines}
+        cur: dict[str, float] = {n: p[0][1] for n, p in pairs.items() if p[0]}
+        old: dict[str, float] = {n: p[1][1] for n, p in pairs.items() if p[1]}
+        now_end = next((p[0][0] for n, p in pairs.items() if p[0] and n == "net_income"), None)
+        before_end = next((p[1][0] for n, p in pairs.items() if p[1] and n == "net_income"), None)
+        if not now_end or not before_end or "operating_income" not in cur or "operating_income" not in old:
+            continue
+        shown = [n for n, _ in lines if n in cur and n in old]
+        item_lines = [
+            {"item": n, "current": format_amount(cur[n], currency), "prior": format_amount(old[n], currency),
+             "change": format_amount(cur[n] - old[n], currency),
+             "change_percent": f"{(cur[n] / old[n] - 1) * 100:.1f}%" if old[n] > 0 else None}
+            for n in shown
+        ]
+        ni_change = cur["net_income"] - old["net_income"]
+        op_change = cur["operating_income"] - old["operating_income"]
+        parts: dict[str, float] = {"operating_income": op_change}
+        findings = [
+            f"Net income changed by {format_amount(ni_change, currency)} "
+            f"({(cur['net_income'] / old['net_income'] - 1) * 100:.1f}%)" if old["net_income"] > 0
+            else f"Net income changed by {format_amount(ni_change, currency)}"
+        ]
+        findings[0] += f" from {before_name} {before_end} to {now_name} {now_end}."
+        limitations: list[str] = []
+        if {"pretax_income", "tax_provision"} <= cur.keys() & old.keys():
+            below_now, below_before = cur["pretax_income"] - cur["operating_income"], old["pretax_income"] - old["operating_income"]
+            other_now = cur["pretax_income"] - cur["tax_provision"] - cur["net_income"]
+            other_before = old["pretax_income"] - old["tax_provision"] - old["net_income"]
+            parts["items_below_operating_income"] = below_now - below_before
+            parts["tax"] = -(cur["tax_provision"] - old["tax_provision"])
+            parts["minority_discontinued_and_other"] = -(other_now - other_before)
+            if cur["pretax_income"] > 0 and old["pretax_income"] > 0:
+                findings.append(
+                    f"Effective tax rate: {old['tax_provision'] / old['pretax_income'] * 100:.1f}% -> "
+                    f"{cur['tax_provision'] / cur['pretax_income'] * 100:.1f}%.")
+        else:
+            parts["everything_below_operating_income"] = ni_change - op_change
+            limitations.append("Pretax income or tax is missing, so financial items, tax and other items cannot be separated.")
+        attribution = [
+            {"item": name, "contribution_to_net_income_change": format_amount(value, currency),
+             "share_of_net_income_change_percent": f"{value / ni_change * 100:.0f}%" if ni_change else None}
+            for name, value in parts.items()
+        ]
+        if not ni_change:
+            origin = "no_change"
+        else:
+            operating_share = op_change / ni_change
+            origin = ("mainly_operating_income" if operating_share >= 0.7
+                      else "mainly_below_operating_income" if (ni_change - op_change) / ni_change >= 0.7
+                      else "mixed")
+        if cur.get("revenue") and old.get("revenue"):
+            margin_now, margin_before = cur["operating_income"] / cur["revenue"], old["operating_income"] / old["revenue"]
+            findings.append(f"Operating margin: {margin_before * 100:.1f}% -> {margin_now * 100:.1f}% "
+                            f"({(margin_now - margin_before) * 100:+.1f} percentage points).")
+        findings.append(
+            f"Operating income changed by {format_amount(op_change, currency)}; "
+            f"origin of the net income change by this arithmetic: {origin.replace('_', ' ')}.")
+        if "unusual_items" not in cur:
+            limitations.append("Yahoo reports no unusual-items line, so exceptional items cannot be isolated.")
+        ratios = []
+        for name in ("gross_profit", "selling_general_administration", "research_and_development", "depreciation_and_amortization"):
+            if cur.get(name) is not None and old.get(name) is not None and cur.get("revenue") and old.get("revenue"):
+                ratios.append({"item": f"{name}_to_revenue",
+                               "current": f"{cur[name] / cur['revenue'] * 100:.1f}%",
+                               "prior": f"{old[name] / old['revenue'] * 100:.1f}%"})
+        comparisons.append({
+            "comparison": label, "current_period": f"{now_name} {now_end}", "prior_period": f"{before_name} {before_end}",
+            "lines": item_lines, "net_income_change_attribution": attribution, "origin_of_net_income_change": origin,
+            "cost_ratios_to_revenue": ratios, "findings": findings, "limitations": limitations,
+        })
+    if not comparisons:
+        return None
+    return {"currency": currency, "comparisons": comparisons, "note": BRIDGE_NOTE}
+
+
+def _cash_flow_context(
+    analysis: FinancialAnalysis, statements: CompanyStatements, currency: str | None, ttm_basis: str, *,
+    ocf: float | None, capex: float | None, fcf: float | None, revenue: float | None, income: float | None,
+) -> dict[str, object]:
+    """Facts for explaining cash flow and CapEx correctly (all TTM, all deterministic)."""
+    context: dict[str, object] = {
+        "period": ttm_basis,
+        "definition": "Free cash flow = operating cash flow minus capital expenditure.",
+    }
+    if ocf is not None:
+        context["operating_cash_flow"] = format_amount(ocf, currency)
+    if capex is not None:
+        context["capital_expenditure"] = format_amount(capex, currency)
+    if fcf is not None:
+        context["free_cash_flow"] = format_amount(fcf, currency)
+    if capex is not None and ocf and ocf > 0:
+        context["capex_share_of_operating_cash_flow"] = f"{capex / ocf * 100:.0f}%"
+    if capex is not None and revenue:
+        context["capex_share_of_revenue"] = f"{capex / revenue * 100:.1f}%"
+    depreciation = _ttm_of(statements, "Depreciation And Amortization")
+    if capex is not None and depreciation and depreciation > 0:
+        context["capex_to_depreciation_and_amortization"] = f"{capex / depreciation:.1f}x"
+    notes = [
+        "CapEx lowers free cash flow directly and in full in the period it is paid. Its effect on net income is "
+        "indirect and gradual (depreciation later, and revenue or profit only if the investment pays off); paying "
+        "CapEx does not itself reduce net income.",
+        "Low free-cash-flow conversion (FCF / net income) does not by itself show that earnings are being reinvested "
+        "in infrastructure: operating cash flow also differs from net income through non-cash items, working capital, "
+        "taxes and non-operating gains that bring no operating cash.",
+    ]
+    if fcf is not None and income and income > 0:
+        context["fcf_conversion_reported_net_income"] = f"{fcf / income:.2f}x"
+    other = _ttm_of(statements, "Other Income Expense")
+    pretax, tax = _ttm_of(statements, "Pretax Income"), _ttm_of(statements, "Tax Provision")
+    if analysis.non_operating is not None and other is not None and pretax and pretax > 0 and tax is not None and income:
+        rate = min(max(tax / pretax, 0.0), 0.5)
+        core = income - other * (1 - rate)
+        context["non_operating_income"] = format_amount(other, currency)
+        context["net_income_excluding_non_operating_approx"] = format_amount(core, currency)
+        if fcf is not None and core > 0:
+            context["fcf_conversion_excluding_non_operating_approx"] = f"{fcf / core:.2f}x"
+        notes.append(
+            f"Reported net income includes non-operating income of {format_amount(other, currency)}, which brings no "
+            "operating cash flow and inflates net income. This depresses FCF / net income, so low conversion here "
+            "partly reflects the gains, not only CapEx. The excluding-gains figures are approximations and Yahoo does "
+            "not say whether the gains are realised or unrealised.")
+    growth = []
+    for label, ttm_name, fy_name in (
+        ("revenue", "revenue_growth_ttm_yoy", "revenue_growth_fy"),
+        ("operating_income", "operating_income_growth_ttm_yoy", "operating_income_growth_fy"),
+        ("operating_cash_flow", "operating_cash_flow_growth_ttm_yoy", "operating_cash_flow_growth_fy"),
+        ("capital_expenditure", "capital_expenditure_growth_ttm_yoy", "capital_expenditure_growth_fy"),
+    ):
+        figure = analysis.figure(ttm_name) or analysis.figure(fy_name)
+        if figure:
+            growth.append({"item": label, "growth": figure.display, "basis": figure.basis})
+    if growth:
+        context["comparable_period_growth"] = growth
+    for name in ("operating_margin_ttm", "roic_fy"):
+        figure = analysis.figure(name)
+        if figure:
+            context[name] = {"display": figure.display, "basis": figure.basis}
+    notes.append(
+        "Investment efficiency: judge it with operating cash flow, operating margin, revenue growth relative to the "
+        "investment and return on invested capital over several periods. CapEx and revenue rising together is not "
+        "evidence that CapEx caused the revenue growth, and the purpose and expected return of the spending are "
+        "unverified unless a company disclosure says so (label such claims as hypotheses).")
+    context["interpretation_notes"] = notes
+    return context
+
+
 def period_alignment(analyses: Sequence[FinancialAnalysis]) -> dict[str, object]:
     """Are the companies' trailing periods compatible? Different or missing TTM ends mean
     cash flow, margins and P/E cover different 12 months and should not be set side by side."""
@@ -609,6 +886,37 @@ def period_alignment(analyses: Sequence[FinancialAnalysis]) -> dict[str, object]
     return {"periods": periods, "comparable": not notes, "notes": notes}
 
 
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+COMPARABLE_DAYS = 100
+
+
+def _period_kind(basis: str) -> str:
+    lowered = basis.lower()
+    for kind, words in (("ttm", ("trailing 12 months",)), ("fiscal_year", ("fiscal year",)), ("quarter", ("quarter ending",)),
+                        ("balance_sheet", ("balance sheet", "equity at")), ("forward", ("forward",))):
+        if any(word in lowered for word in words):
+            return kind
+    return "other"
+
+
+def _row_comparability(values: Mapping[str, "Figure | None"]) -> tuple[bool, str]:
+    """Is one comparison row built from like-for-like periods across all companies?"""
+    missing = [symbol for symbol, figure in values.items() if figure is None]
+    if missing:
+        return False, f"Not available for {', '.join(missing)}; the companies cannot be compared on this metric."
+    kinds = {_period_kind(f.basis) for f in values.values()}
+    if len(kinds) > 1:
+        return False, f"Different period types are mixed ({', '.join(sorted(kinds))})."
+    ends = []
+    for figure in values.values():
+        match = _DATE.search(figure.basis)
+        if match:
+            ends.append(date.fromisoformat(match.group()))
+    if "forward" not in kinds and len(ends) == len(values) and (max(ends) - min(ends)).days > COMPARABLE_DAYS:
+        return False, f"Period ends differ by more than {COMPARABLE_DAYS} days ({min(ends)} to {max(ends)})."
+    return True, "Same period type and aligned period ends."
+
+
 def comparison_table(analyses: Sequence[FinancialAnalysis]) -> dict[str, object]:
     """Side-by-side ratios for a company and its peers.
 
@@ -617,7 +925,8 @@ def comparison_table(analyses: Sequence[FinancialAnalysis]) -> dict[str, object]
     compared with a non-financial one.
     """
     metrics = (
-        "revenue_growth_fy", "revenue_growth_latest_quarter_yoy", "operating_margin_ttm", "net_margin_ttm",
+        "revenue_growth_ttm_yoy", "revenue_growth_fy", "revenue_growth_latest_quarter_yoy",
+        "net_income_growth_ttm_yoy", "operating_margin_ttm", "net_margin_ttm", "operating_margin_fy", "net_margin_fy",
         "roe_ttm", "roic_fy", "fcf_margin_ttm", "net_debt_to_ebitda_ttm", "ev_to_ebitda_ttm",
         "price_to_sales_ttm", "fcf_yield_ttm", "price_to_book", "trailing_pe", "forward_pe",
     )
@@ -630,8 +939,11 @@ def comparison_table(analyses: Sequence[FinancialAnalysis]) -> dict[str, object]
         values = {a.provider_symbol: a.figure(name) for a in analyses}
         if not any(values.values()):
             continue
+        comparable, note = _row_comparability(values)
         rows.append({
             "metric": name,
+            "comparable_periods": comparable,
+            "comparability_note": note,
             "values": {
                 symbol: ({"display": f.display, "basis": f.basis} if f else None)
                 for symbol, f in values.items()
@@ -641,7 +953,11 @@ def comparison_table(analyses: Sequence[FinancialAnalysis]) -> dict[str, object]
         "rows": rows,
         "periods": {a.provider_symbol: {"fiscal_year_end": str(a.fiscal_year_end), "ttm_end": str(a.ttm_end)} for a in analyses},
         "period_alignment": period_alignment(analyses),
-        "notes": notes + ["Latest-quarter dates can differ between companies; compare with the periods shown."],
+        "notes": notes + [
+            "Prefer rows whose comparable_periods is true (same period type, ends within about 100 days). A row marked false "
+            "mixes period types, has different period ends or is missing for a company: disclose that and draw no strong "
+            "conclusion from it. Fiscal-year (_fy) rows are fallbacks and are not comparable with TTM rows.",
+        ],
     }
 
 

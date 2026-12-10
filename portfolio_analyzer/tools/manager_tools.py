@@ -12,6 +12,7 @@ from ..data.service import AnalysisDataUnavailable, MarketDataService
 from . import state as st
 
 ACTIONS = ("set_quantity", "change_percent", "remove")
+PRICE_ACTION = "price_change_percent"
 
 
 def apply_changes(
@@ -63,6 +64,43 @@ def apply_changes(
     if not result:
         raise ValueError("A scenario must keep at least one holding.")
     return Portfolio(holdings=result)
+
+
+def apply_scenario(
+    portfolio: Portfolio,
+    changes: list[dict[str, str]],
+    base_price_changes: dict[str, Decimal] | None = None,
+) -> tuple[Portfolio, dict[str, Decimal]]:
+    """Apply quantity changes and assumed price moves to ``portfolio`` (a scenario or the real
+    portfolio) and return the new portfolio plus the price moves in effect.
+
+    Price moves are instantaneous percentages applied to the latest close; a new move for a stock
+    replaces its earlier one. Everything not mentioned in ``changes`` is retained."""
+    price_changes = [c for c in changes if c.get("action", "").strip() == PRICE_ACTION]
+    quantity_changes = [c for c in changes if c.get("action", "").strip() != PRICE_ACTION]
+    result = apply_changes(portfolio, quantity_changes) if quantity_changes else portfolio
+    names = {h.symbol.casefold(): h.symbol for h in result.holdings}
+    shocks = {k: v for k, v in (base_price_changes or {}).items() if k.casefold() in names}
+    seen: set[str] = set()
+    for change in price_changes:
+        name = change.get("symbol", "")
+        key = name.strip().casefold()
+        if key not in names:
+            raise ValueError(
+                f"{name!r} is not a holding in this scenario. Holdings: "
+                + ", ".join(h.symbol for h in result.holdings) + "."
+            )
+        if key in seen:
+            raise ValueError(f"{name} has more than one price change.")
+        seen.add(key)
+        try:
+            value = Decimal(str(change.get("value", "")).strip())
+        except InvalidOperation:
+            raise ValueError(f"Invalid value {change.get('value')!r} for {name}.")
+        if not value.is_finite() or value <= Decimal(-100):
+            raise ValueError(f"A price change of {value}% for {name} is not possible (must be above -100).")
+        shocks[names[key]] = value
+    return result, shocks
 
 
 def make_manager_tools(data: MarketDataService) -> list[Callable]:
@@ -150,28 +188,49 @@ def make_manager_tools(data: MarketDataService) -> list[Callable]:
         }
 
     def create_scenario(
-        description: str, changes: list[dict[str, str]], tool_context: ToolContext
+        description: str,
+        changes: list[dict[str, str]],
+        tool_context: ToolContext,
+        base_scenario_id: str = "",
     ) -> dict:
         """Create a hypothetical portfolio without changing the real one.
 
-        Afterwards ask the Risk Analyst to analyse or compare it by scenario id.
+        Only EXISTING holdings can be modified; new holdings cannot be added.
+        For a follow-up that changes one assumption ("what if AMZN fell 30%
+        instead?") pass the earlier scenario's id as `base_scenario_id`: every
+        assumption of that scenario is kept and only the stocks named in
+        `changes` are updated. Without a base the scenario starts from the real
+        portfolio. Afterwards ask the Risk Analyst to analyse or compare it by
+        scenario id, and state ALL assumptions in effect (`assumptions`).
 
         Args:
-            description: Short description, e.g. "Reduce AMZN by 50%".
+            description: Short description of ALL assumptions, e.g. "AMZN -30%
+                price, MSFT quantity halved".
             changes: Each change is a dict with string values: "symbol" (a
                 portfolio symbol such as "AMZN"), "action" (one of
-                "set_quantity", "change_percent", "remove") and "value"
-                (new share count for set_quantity; signed percent such as
-                "-50" for change_percent; omitted for remove).
+                "set_quantity", "change_percent", "remove", "price_change_percent")
+                and "value" (new share count for set_quantity; signed percent
+                such as "-50" for change_percent, which changes the NUMBER OF
+                SHARES; omitted for remove; for price_change_percent an assumed
+                instantaneous price move such as "-30" applied to the latest
+                close, which changes market value and weights but not the share
+                count; a new price move for a stock replaces its earlier one).
+            base_scenario_id: Earlier scenario to build on, or "" to start from
+                the real portfolio.
         """
         state = tool_context.state
         original = st.load_portfolio(state)
         try:
-            scenario = apply_changes(original, changes)
-        except ValueError as error:
-            return {"status": "error", "message": str(error)}
+            if base_scenario_id:
+                _, base = st.load_scenario(state, base_scenario_id)
+                base_prices = st.load_scenario_price_changes(state, base_scenario_id)
+            else:
+                base, base_prices = original, {}
+            scenario, price_changes = apply_scenario(base, changes, base_prices)
+        except (ValueError, KeyError) as error:
+            return {"status": "error", "message": str(error.args[0] if isinstance(error, KeyError) else error)}
         scenario_id = f"s{len(state.get(st.SCENARIOS) or {}) + 1}"
-        st.save_scenario(state, scenario_id, description, scenario)
+        st.save_scenario(state, scenario_id, description, scenario, price_changes)
         after = {h.symbol: h.quantity for h in scenario.holdings}
         quantity_changes = {
             h.symbol: {"before": str(h.quantity), "after": str(after.get(h.symbol, 0))}
@@ -182,8 +241,17 @@ def make_manager_tools(data: MarketDataService) -> list[Callable]:
             "status": "ok",
             "scenario_id": scenario_id,
             "description": description,
+            "based_on": base_scenario_id or "the real portfolio",
+            "assumptions": {
+                "quantity_changes_vs_real_portfolio": quantity_changes,
+                "assumed_instantaneous_price_changes_percent": {k: str(v) for k, v in price_changes.items()},
+            },
             "quantity_changes": quantity_changes,
-            "note": "The real portfolio is unchanged.",
+            "note": (
+                "The real portfolio (holdings, quantities and average costs) is unchanged. A price change is an "
+                "instantaneous hypothetical move: it changes current value and portfolio weights, not the share "
+                "count or the historical returns. New holdings cannot be added to a scenario."
+            ),
         }
 
     def refresh_market_data(tool_context: ToolContext) -> dict:

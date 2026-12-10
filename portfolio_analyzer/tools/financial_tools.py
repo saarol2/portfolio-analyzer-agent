@@ -34,7 +34,7 @@ _LEGAL_WORDS = {
 # Figures shown in a regular (concise) analysis; "detailed" returns everything.
 SUMMARY_FIGURES = {
     "revenue_growth_fy", "revenue_growth_latest_quarter_yoy", "net_income_growth_fy",
-    "net_income_growth_latest_quarter_yoy",
+    "net_income_growth_latest_quarter_yoy", "revenue_growth_ttm_yoy", "net_income_growth_ttm_yoy",
     "operating_margin_ttm", "operating_margin_fy", "net_margin_ttm", "net_margin_fy",
     "roe_ttm", "roe_fy", "roic_fy", "rotce_approx_ttm", "net_interest_income_growth_fy",
     "operating_cash_flow_ttm", "free_cash_flow_ttm", "free_cash_flow_fy",
@@ -171,9 +171,12 @@ def _serialize_analysis(analysis: FinancialAnalysis, detail: str) -> dict[str, o
             for d in analysis.developments
         ],
     }
+    result["period_comparability_notes"] = analysis.comparability_notes
     if detail == "detailed":
         result["history"] = analysis.history
         result["history_table"] = analysis.history_table
+        result["profit_bridge"] = analysis.profit_bridge
+        result["cash_flow_context"] = analysis.cash_flow_context
     return result
 
 
@@ -291,6 +294,10 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
         }
         if detail == "detailed":
             tool_context.state[st.DETAILED_FINANCIAL_RESULTS] = result
+            st.record_summary(
+                tool_context.state, "portfolio" if len(tickers) == len(st.load_provider_symbols(state)) else "selected",
+                [_serialize_analysis(a, "summary") for a in analyses],
+            )
         return result
 
     def compare_companies(
@@ -299,9 +306,11 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
         """Check proposed competitors of a holding and compare them on many metrics.
 
         You propose peers from your business knowledge; this tool screens them.
-        A peer is rejected when its ticker is invalid or unavailable, its Yahoo
-        company name does not match the name you gave (wrong ticker), it has no
-        rationale, or Yahoo classifies it in a different sector. Kept peers get
+        Peers do NOT have to be portfolio holdings (only the subject must be).
+        A peer is rejected only when its ticker is invalid or returns no data
+        (each rejection has a `reason_code` and the specific reason), its Yahoo
+        company name does not match the name you gave (wrong ticker), or it has no
+        rationale. A different Yahoo sector is only a caveat. Kept peers get
         `assessed_relationship`: "direct_competitor_candidate" only if you
         claimed "direct" AND Yahoo lists the same industry, otherwise
         "broader_industry_peer". Either way this is a model suggestion, not a
@@ -344,7 +353,7 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
             elif not peer.get("name", "").strip():
                 reason = "the intended company name was not given"
             if reason:
-                rejected.append({"ticker": ticker or raw, "reason": reason})
+                rejected.append({"ticker": ticker or raw, "reason_code": "invalid_request", "reason": reason})
             else:
                 proposed[ticker] = peer
 
@@ -358,27 +367,26 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
         for ticker, peer in proposed.items():
             company = companies.get(ticker)
             if company is None:
+                detail = next((f["message"] for f in failed if f["symbol"] == ticker), "")
                 rejected.append({
                     "ticker": ticker,
-                    "reason": "no Yahoo Finance data for this ticker (check the exchange suffix, e.g. .ST "
-                    "Stockholm, .CO Copenhagen, .HE Helsinki, .SW Zurich); it is NOT a verified competitor",
+                    "reason_code": "no_data_retrieved",
+                    "reason": "Yahoo Finance returned no profile data for this ticker after a retry"
+                    + (f" ({detail})" if detail else "")
+                    + ". It may be a wrong exchange suffix (e.g. .ST Stockholm, .CO Copenhagen, .HE Helsinki, "
+                    ".SW Zurich) or a temporary service failure; retry once with the corrected ticker. This is a "
+                    "data-retrieval limitation, not a statement about whether the company is a competitor.",
                 })
                 continue
             if not name_matches(peer["name"], company.company_name):
                 rejected.append({
                     "ticker": ticker,
+                    "reason_code": "ticker_name_mismatch",
                     "reason": f"the ticker resolves to {company.company_name!r}, not {peer['name']!r}; "
                     "likely the wrong ticker",
                 })
                 continue
             evidence = assess_peer(subject_company, company)
-            if evidence == "different_sector":
-                rejected.append({
-                    "ticker": ticker,
-                    "reason": f"Yahoo classifies it in a different sector ({company.sector}) "
-                    f"than {subject_ticker} ({subject_company.sector})",
-                })
-                continue
             accepted[ticker] = company
             direct = peer["relationship"] == "direct" and evidence == "same_industry"
             assessments.append({
@@ -390,6 +398,12 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
                 "subject_industry": subject_company.industry,
                 "peer_industry": company.industry,
                 "assessed_relationship": "direct_competitor_candidate" if direct else "broader_industry_peer",
+                "classification_caveat": (
+                    f"Yahoo classifies it in a different sector ({company.sector}) than {subject_ticker} "
+                    f"({subject_company.sector}); it is kept because the business overlap is the analyst's, "
+                    "but treat the comparison cautiously."
+                    if evidence == "different_sector" else None
+                ),
             })
 
         analyses: list[FinancialAnalysis] = []
@@ -411,9 +425,23 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
                 "business_summary": company.business_summary, "financial_currency": company.financial_currency,
             }
 
+        compared = [a.provider_symbol for a in analyses]
+        limitations: list[str] = []
+        if len(analyses) < 2:
+            limitations.append(
+                "No competitor could be compared. Report the specific reasons in rejected_candidates and failed. "
+                "Competitors do NOT need to be portfolio holdings, so never say a company cannot be analysed "
+                "because it is not in the portfolio."
+            )
+        st.record_summary(
+            state, "comparison",
+            [_serialize_analysis(a, "summary") for a in analyses],
+        )
         return {
             "status": "ok",
             "subject": subject_company.provider_symbol,
+            "companies_compared": compared,
+            "limitations": limitations,
             "profiles": [profile(c) for c in (subject_company, *accepted.values())],
             "peer_assessments": assessments,
             "comparison": comparison_table(analyses) if len(analyses) > 1 else None,
@@ -422,6 +450,106 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
             "failed": statements_failed,
             "data_retrieval": retrieval,
             "source": "Yahoo Finance via yfinance",
+        }
+
+    def assess_bank_capital(
+        symbol: str,
+        cet1_ratio_percent: float,
+        cet1_period: str,
+        cet1_source_url: str,
+        minimum_cet1_percent: float,
+        requirement_period: str,
+        requirement_source_url: str,
+        tool_context: ToolContext,
+        stress_capital_buffer_percent: float | None = None,
+        gsib_surcharge_percent: float | None = None,
+        countercyclical_buffer_percent: float | None = None,
+        other_buffer_percent: float | None = None,
+        approach: str = "",
+    ) -> dict:
+        """Compare a bank's reported CET1 ratio with its regulatory requirement (deterministic).
+
+        Yahoo does not provide CET1, so first call research_financial_development
+        (topic e.g. "CET1 ratio and regulatory capital requirements", causes
+        ["CET1 ratio", "stress capital buffer", "G-SIB surcharge"], period the
+        latest quarter) to retrieve the bank's earnings release, financial
+        supplement or regulatory disclosure, then pass ONLY numbers that a
+        retrieved passage states, with that source's URL. Python adds the
+        requirement components and computes the buffer; do not do the arithmetic
+        yourself. Leave a component as null when the sources do not state it
+        (null means "not found", 0 means "stated as not applicable").
+
+        Args:
+            symbol: Portfolio symbol of the bank.
+            cet1_ratio_percent: Reported CET1 ratio, e.g. 15.7.
+            cet1_period: Period the ratio refers to, e.g. "Q3 2026 (30 Sep 2026)".
+            cet1_source_url: URL of the retrieved source stating the ratio.
+            minimum_cet1_percent: Regulatory minimum (e.g. 4.5 under Basel III).
+            requirement_period: Period/date the requirement applies to.
+            requirement_source_url: URL of the retrieved source for the requirement.
+            stress_capital_buffer_percent: US stress capital buffer, if applicable.
+            gsib_surcharge_percent: G-SIB surcharge, if applicable.
+            countercyclical_buffer_percent: Countercyclical buffer, if applicable.
+            other_buffer_percent: Any other stated CET1 buffer (e.g. conservation buffer, Pillar 2).
+            approach: "Standardized" or "Advanced" if the source says which applies.
+        """
+        state = tool_context.state
+        ticker = st.holding_ticker(state, symbol)
+        if ticker is None:
+            return {"status": "error", "message": f"{symbol!r} is not a holding in this portfolio."}
+        retrieved = {u.rstrip("/").lower() for u in state.get(st.RESEARCH_SOURCES) or []}
+        for name, value in (("cet1_ratio_percent", cet1_ratio_percent), ("minimum_cet1_percent", minimum_cet1_percent)):
+            if not 0 < value < 50:
+                return {"status": "error", "message": f"{name}={value} is not a plausible percentage."}
+        components = {
+            "minimum_cet1": minimum_cet1_percent,
+            "stress_capital_buffer": stress_capital_buffer_percent,
+            "gsib_surcharge": gsib_surcharge_percent,
+            "countercyclical_buffer": countercyclical_buffer_percent,
+            "other_buffer": other_buffer_percent,
+        }
+        for name, value in components.items():
+            if value is not None and not 0 <= value < 30:
+                return {"status": "error", "message": f"{name}={value} is not a plausible percentage."}
+        provided = {k: v for k, v in components.items() if v is not None}
+        missing = [k for k, v in components.items() if v is None and k != "other_buffer"]
+        requirement = sum(provided.values())
+        buffer = cet1_ratio_percent - requirement
+        cet1_verified = cet1_source_url.rstrip("/").lower() in retrieved
+        requirement_verified = requirement_source_url.rstrip("/").lower() in retrieved
+        warnings = []
+        if not cet1_verified:
+            warnings.append("The CET1 source URL was not retrieved by research in this conversation: do not cite it or present the ratio as confirmed.")
+        if not requirement_verified:
+            warnings.append("The requirement source URL was not retrieved by research in this conversation: do not present the requirement as confirmed.")
+        if missing:
+            warnings.append(
+                f"Components not found in the sources: {', '.join(missing)}. The requirement below EXCLUDES them, so the "
+                "buffer is an upper bound; say which components are missing and that the true buffer may be smaller."
+            )
+        return {
+            "status": "ok",
+            "company": ticker,
+            "approach": approach or "not stated",
+            "reported_cet1_ratio": f"{cet1_ratio_percent:.2f}% ({cet1_period})",
+            "requirement_period": requirement_period,
+            "requirement_components_percent": {k: provided.get(k) for k in components},
+            "total_requirement_percent": round(requirement, 2),
+            "requirement_complete": not missing,
+            "capital_buffer_percentage_points": round(buffer, 2),
+            "buffer_over_minimum_only_percentage_points": round(cet1_ratio_percent - minimum_cet1_percent, 2),
+            "meets_requirement": buffer >= 0,
+            "sources": {
+                "cet1": {"url": cet1_source_url, "retrieved_by_research": cet1_verified},
+                "requirement": {"url": requirement_source_url, "retrieved_by_research": requirement_verified},
+            },
+            "warnings": warnings,
+            "notes": [
+                "Buffer = reported CET1 ratio minus the sum of the requirement components (all in percent of risk-weighted assets).",
+                "The ratio and requirement may be measured at different dates and under different approaches (Standardized vs "
+                "Advanced); state the periods and approach. Requirements can change (e.g. the stress capital buffer is reset "
+                "annually); this is a historical comparison, not a forecast.",
+            ],
         }
 
     async def research_financial_development(
@@ -496,4 +624,7 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
             ),
         }
 
-    return [get_company_fundamentals, get_financial_analysis, compare_companies, research_financial_development]
+    return [
+        get_company_fundamentals, get_financial_analysis, compare_companies,
+        research_financial_development, assess_bank_capital,
+    ]

@@ -34,9 +34,10 @@ with its competitors?", "What if I halved my Amazon position?", or a general que
 
 ```
 portfolio_manager (LlmAgent, talks to the user)
- ├─ tools: get_portfolio_overview, create_scenario, refresh_market_data
- ├─ AgentTool → financial_analyst : get_company_fundamentals, compare_companies
- ├─ AgentTool → news_analyst      : get_company_news
+ ├─ tools: get_portfolio_valuation, get_portfolio_overview, create_scenario, refresh_market_data
+ ├─ AgentTool → financial_analyst : get_company_fundamentals, get_financial_analysis, compare_companies,
+ │                                  research_financial_development, assess_bank_capital
+ ├─ AgentTool → news_analyst      : get_company_news, search_company_news (non-holdings, on request)
  ├─ AgentTool → risk_analyst      : get_portfolio_risk, compare_scenario_risk
  └─ AgentTool → full_portfolio_analysis (SequentialAgent)
         ├─ ParallelAgent: financial_analyst | news_analyst | risk_analyst
@@ -133,8 +134,9 @@ about any that were not (`TurnResult.unverified_links`).
 
 The Financial Analyst proposes up to three peers per holding as `{ticker, name, relationship,
 rationale}`. `compare_companies` rejects invalid, duplicate or unjustified suggestions, tickers whose
-Yahoo company name does not match the stated name (wrong ticker), peers Yahoo has no data for, and
-peers in a different Yahoo sector. A peer is only a `direct_competitor_candidate` if it was claimed
+Yahoo company name does not match the stated name (wrong ticker) and peers Yahoo has no data for
+(with a coded, specific reason). Peers need not be portfolio holdings. A peer in a different Yahoo
+sector is kept with a caveat. A peer is only a `direct_competitor_candidate` if it was claimed
 direct **and** shares Yahoo's industry; otherwise it is a `broader_industry_peer`. Kept peers are
 compared in one table of ratios (growth, margins, ROE/ROIC, FCF margin, leverage, valuation) with
 periods and data-quality flags. These are model suggestions screened by Yahoo's classification,
@@ -175,15 +177,24 @@ Dependencies point one way: `data` ← `analytics` ← `tools` ← `agents` ← 
 - Routing and peer choices depend on the LLM following its instructions; use `/trace` to see
   what actually ran. Peer tickers come from the model's knowledge and are sometimes wrong
   (the tool rejects and reports unavailable ones).
-- Yahoo's sector/industry labels can miss genuine cross-sector competitors, so those are
-  rejected conservatively.
+- Yahoo's sector/industry labels can miss genuine cross-sector competitors; such peers are kept
+  with a caveat rather than rejected.
 - Financial data is Yahoo's: statements can be missing, restated, or inconsistent with headline
-  figures (flagged, not corrected); CET1 and net interest margin are not available.
+  figures (flagged, not corrected). Yahoo has no previous-year TTM when it returns fewer than eight
+  quarters (growth then falls back to fiscal year vs prior fiscal year, never FY vs TTM), and no CET1 or
+  net interest margin: CET1 is researched from the bank's own disclosures and compared with its
+  requirement by `assess_bank_capital`.
 - Research depends on free web search, which is intermittent; SEC EDGAR's API rejects anonymous
   clients, so filings are found only through search. PDFs are capped (120 pages, 25 MB), paywalled or
   script-rendered pages cannot be read, and passage selection is keyword-based. Whether a passage
   really explains a figure is for the model to judge, labelled as confirmed/plausible/unverified.
 - Risk uses one year of daily history and today's weights; it describes the past only.
-- Scenarios can change or remove existing holdings, not add new securities.
+- Scenarios can change quantities, remove existing holdings or apply an assumed instantaneous price
+  move to them (follow-ups build on an earlier scenario with `base_scenario_id`); they cannot add new
+  securities. A price move changes values and weights only; the recalculated risk applies the new weights
+  to the same history and is not a forecast.
+- Risk contributions use the covariance of one year of daily returns (Euler allocation of variance).
+- Yahoo price/profile/news lookups are retried (3 price attempts, 1 retry for others); failures are
+  never cached or replaced by other data.
 - The News Analyst has no separate article-details tool: Yahoo's feed already returns each
   article's summary and link.

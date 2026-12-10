@@ -38,8 +38,10 @@ def build_risk_report(
     *,
     frequency: str,
     lookback: str,
+    price_changes_percent: dict[str, Decimal] | None = None,
 ) -> dict[str, object]:
     """Merge valuation and risk results into one JSON-compatible dictionary."""
+    shocks = {k.casefold(): v for k, v in (price_changes_percent or {}).items()}
     risk_by_key = {(h.symbol, h.exchange): h for h in risk.holdings}
     holdings = []
     sector_weights: dict[str, Decimal] = {}
@@ -55,6 +57,8 @@ def build_risk_report(
                 "currency": holding.currency,
                 "sector": sector,
                 "quantity": str(holding.quantity),
+                "assumed_price_change_percent": _num(shocks[holding.symbol.casefold()])
+                if holding.symbol.casefold() in shocks else None,
                 "weight_percent": _num(holding.allocation_percent),
                 "market_value_base": _num(holding.market_value_base),
                 "annualized_volatility_percent": _num(r.annualized_volatility_percent),
@@ -92,6 +96,7 @@ def build_risk_report(
             "return_observations": risk.observations,
             "methodology": risk.methodology,
         },
+        "risk_contributions": _contributions_report(risk),
         "correlations": [
             {
                 "pair": f"{c.first_symbol}/{c.second_symbol}",
@@ -104,6 +109,49 @@ def build_risk_report(
         ],
         "history": {"frequency": frequency, "requested_lookback": lookback, "note": HISTORICAL_ONLY},
         "warnings": list(risk.warnings),
+    }
+
+
+CONTRIBUTION_NOTES = (
+    "Contribution to portfolio risk is calculated from the covariance of daily returns and today's weights, so it "
+    "includes correlations: a holding's contribution = its weight x its covariance with the whole portfolio. "
+    "contribution_percent adds up to 100 and contribution_to_volatility_percent adds up to the portfolio's "
+    "annualized volatility.",
+    "Standalone volatility is how much a stock moves on its own; a stock with high standalone volatility can contribute "
+    "little (small weight, or low correlation with the rest) and a calmer stock can contribute a lot (large weight, "
+    "moves with the rest). Rank risk drivers by contribution_percent, never by standalone volatility or weight alone.",
+    "Maximum drawdown is a historical peak-to-trough fall of one stock; it is not that stock's contribution to today's "
+    "portfolio risk. Low correlation reduces risk in this historical sample but is not a guaranteed hedge: correlations "
+    "change over time and tend to rise in market stress, and diversification depends on the whole portfolio.",
+)
+
+
+def _contributions_report(risk: PortfolioRisk) -> dict[str, object]:
+    if not risk.contributions:
+        return {
+            "available": False,
+            "limitation": "Too little shared return history to estimate the covariance, so contributions to portfolio "
+                          "risk could not be calculated; do not rank holdings by contribution.",
+        }
+    return {
+        "available": True,
+        "method": "Euler allocation of portfolio variance from the covariance of daily returns (dates shared by all holdings)",
+        "history_start": _iso(risk.contribution_dates[0]),
+        "history_end": _iso(risk.contribution_dates[1]),
+        "ranking_most_to_least": [
+            {
+                "rank": rank,
+                "symbol": c.symbol,
+                "weight_percent": _num(c.weight_percent),
+                "standalone_volatility_percent": _num(c.standalone_volatility_percent),
+                "contribution_to_volatility_percent_points": _num(c.contribution_to_volatility_percent),
+                "contribution_percent_of_total_risk": _num(c.contribution_percent),
+                "correlation_with_portfolio": _num(c.correlation_with_portfolio, 3),
+                "beta_to_portfolio": _num(c.beta_to_portfolio, 2),
+            }
+            for rank, c in enumerate(risk.contributions, start=1)
+        ],
+        "notes": list(CONTRIBUTION_NOTES),
     }
 
 
@@ -137,6 +185,18 @@ def scenario_notes(before: dict, after: dict) -> list[str]:
     return notes
 
 
+SHOCK_NOTES = (
+    "A hypothetical price change is an instantaneous shock to today's values: it changes the number-of-shares-times-"
+    "price values and therefore the portfolio weights (a stock that falls becomes a smaller weight, one that rises a "
+    "larger weight). It does not change the share counts, the average purchase prices or the real portfolio.",
+    "Volatility, drawdown and risk contributions after the shock are recalculated by applying the NEW weights to the "
+    "SAME historical returns. They describe how a portfolio with those weights would have behaved historically; the "
+    "shock itself is not added to the return history and nothing here predicts future risk. A lower recalculated "
+    "historical volatility does not mean the portfolio has become inherently safer, and a price shock does not change "
+    "the underlying stocks' future expected risk.",
+)
+
+
 def make_risk_tools(data: MarketDataService) -> list[Callable]:
     def _analyze(
         tool_context: ToolContext, scenario_id: str
@@ -151,8 +211,10 @@ def make_risk_tools(data: MarketDataService) -> list[Callable]:
         )
         description = None
         portfolio = original
+        price_changes: dict[str, Decimal] = {}
         if scenario_id:
             description, portfolio = st.load_scenario(state, scenario_id)
+            price_changes = st.load_scenario_price_changes(state, scenario_id)
 
         sectors: dict[tuple[str, str], str] = {}
         gaps: list[str] = []
@@ -167,10 +229,14 @@ def make_risk_tools(data: MarketDataService) -> list[Callable]:
             sectors[key] = company.sector or NOT_REPORTED
             if company.sector is None:
                 gaps.append(f"Yahoo Finance did not report a sector for {holding.symbol}.")
-        valuation, risk = calculate_analysis(portfolio, snapshot.value)
+        valuation, risk = calculate_analysis(portfolio, snapshot.value, price_changes)
         report = build_risk_report(
-            valuation, risk, sectors, frequency=data.interval, lookback=data.period
+            valuation, risk, sectors, frequency=data.interval, lookback=data.period,
+            price_changes_percent=price_changes,
         )
+        if price_changes:
+            report["scenario_price_changes_percent"] = {k: str(v) for k, v in price_changes.items()}
+            report["scenario_notes"] = list(SHOCK_NOTES)
         report["data_gaps"] = gaps + [f"Price data: {w}" for w in snapshot.value.warnings]
         return report, snapshot.metadata(), description
 
@@ -245,7 +311,8 @@ def make_risk_tools(data: MarketDataService) -> list[Callable]:
                     for symbol in sorted(set(weights_before) | set(weights_after))
                 },
             },
-            "interpretation_notes": scenario_notes(before, after),
+            "total_market_value_change_base": _delta(after["total_market_value_base"], before["total_market_value_base"]),
+            "interpretation_notes": scenario_notes(before, after) + (list(SHOCK_NOTES) if after.get("scenario_notes") else []),
             "data_retrieval": retrieval,
         }
 

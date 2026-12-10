@@ -47,8 +47,8 @@ class AgentTreeTests(unittest.TestCase):
 
     def test_each_specialist_only_has_its_own_tools(self) -> None:
         agents = self.agent_tools()
-        self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "get_financial_analysis", "compare_companies", "research_financial_development"})
-        self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news"})
+        self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "get_financial_analysis", "compare_companies", "research_financial_development", "assess_bank_capital"})
+        self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news", "search_company_news"})
         self.assertEqual(tool_names(agents["risk_analyst"]), {"get_portfolio_risk", "compare_scenario_risk"})
 
     def test_manager_instruction_separates_general_questions_from_portfolio_ones(self) -> None:
@@ -351,74 +351,63 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DetailedSummaryTableTests(unittest.TestCase):
-    def test_table_replaces_incomplete_model_table_and_lists_every_holding_once(self) -> None:
-        symbols = (
-            ("AMZN", "NASDAQ"),
-            ("GOOGL", "NASDAQ"),
-            ("JPM", "NYSE"),
-            ("ESSITY-B", "STO"),
-            ("NOVO-B", "CPH"),
-            ("ATCO-B", "STO"),
-            ("MEKKO", "HEL"),
-        )
-        state = {
-            st.PORTFOLIO: [
-                {"symbol": symbol, "exchange": exchange}
-                for symbol, exchange in symbols
-            ],
-            st.PROVIDER_SYMBOLS: {
-                f"{symbol}|{exchange}": (
-                    f"{symbol}.ST" if exchange == "STO"
-                    else f"{symbol}.CO" if exchange == "CPH"
-                    else f"{symbol}.HE" if exchange == "HEL"
-                    else symbol
-                )
-                for symbol, exchange in symbols
-            },
-            st.DETAILED_FINANCIAL_RESULTS: {
-                "companies": [
-                    {
-                        "provider_symbol": "AMZN",
-                        "company_name": "Amazon.com, Inc.",
-                        "analysis_profile": "standard",
-                        "figures": {
-                            "growth": [
-                                {
-                                    "name": "revenue_growth_fy",
-                                    "display": "12.0%",
-                                    "basis": "fiscal year 2025",
-                                }
-                            ]
-                        },
-                    }
-                ]
-            },
+    def company(self, symbol, name=None, profile="standard", growth="12.0%"):
+        figures = {"growth": [{"name": "revenue_growth_fy", "display": growth, "basis": "fiscal year 2025"}]} if growth else {}
+        return {"provider_symbol": symbol, "company_name": name, "analysis_profile": profile, "figures": figures}
+
+    def state(self, *entries):
+        symbols = ("AMZN", "GOOGL", "JPM")
+        return {
+            st.PORTFOLIO: [{"symbol": s, "exchange": "NASDAQ"} for s in symbols],
+            st.PROVIDER_SYMBOLS: {f"{s}|NASDAQ": s for s in symbols},
+            st.SUMMARY_LOG: [{"scope": scope, "companies": companies} for scope, companies in entries],
         }
-        old_table = (
-            "## Detailed Company Summaries\n\n"
-            "| Holding |\n|---|\n| AMZN |\n| JPM |"
-        )
 
-        result = _replace_detailed_company_summaries(
-            old_table, _detailed_company_summaries(state)
-        )
-        rows = [
-            line for line in result.splitlines()
-            if line.startswith("| ") and not line.startswith("| Holding")
-            and not line.startswith("|---")
-        ]
-        row_symbols = [line.split("|")[1].strip().split(" ")[0] for line in rows]
+    @staticmethod
+    def row_symbols(text):
+        rows = [l for l in text.splitlines() if l.startswith("| ") and not l.startswith("| Company")]
+        return [row.split("|")[1].strip().split(" ")[0] for row in rows]
 
-        self.assertEqual(
-            row_symbols,
-            [
-                state[st.PROVIDER_SYMBOLS][f"{symbol}|{exchange}"]
-                for symbol, exchange in symbols
-            ],
-        )
-        self.assertEqual(len(row_symbols), len(set(row_symbols)))
-        self.assertIn("12.0% (fiscal year 2025)", result)
-        self.assertIn("| GOOGL | N/A | N/A | N/A | N/A |", result)
+    def test_single_company_analysis_shows_only_that_company(self) -> None:
+        state = self.state(("selected", [self.company("AMZN", "Amazon.com, Inc.")]))
+        table = _detailed_company_summaries(state)
+        self.assertEqual(self.row_symbols(table), ["AMZN"])
+        self.assertIn("12.0% (fiscal year 2025)", table)
+
+    def test_comparison_shows_only_the_compared_companies_and_marks_non_holdings(self) -> None:
+        state = self.state(("comparison", [self.company("AMZN"), self.company("MSFT", "Microsoft")]))
+        table = _detailed_company_summaries(state)
+        self.assertEqual(self.row_symbols(table), ["AMZN", "MSFT"])
+        self.assertIn("MSFT (Microsoft) (comparison company)", table)
+        self.assertNotIn("GOOGL", table)
+
+    def test_full_portfolio_analysis_shows_every_holding_once(self) -> None:
+        companies = [self.company(s) for s in ("AMZN", "GOOGL", "JPM")]
+        table = _detailed_company_summaries(self.state(("portfolio", companies), ("portfolio", companies)))
+        self.assertEqual(self.row_symbols(table), ["AMZN", "GOOGL", "JPM"])
+
+    def test_missing_values_are_not_available_never_na_or_zero_and_empty_rows_are_dropped(self) -> None:
+        state = self.state(("portfolio", [self.company("AMZN"), self.company("GOOGL", growth=None)]))
+        table = _detailed_company_summaries(state)
+        self.assertEqual(self.row_symbols(table), ["AMZN"])
+        self.assertNotIn("N/A", table)
+        self.assertIn("not available", table)  # AMZN has no margin/FCF/valuation figures
+        self.assertIn("No figures could be retrieved for: GOOGL", table)
+        self.assertIn("is not zero", table)
+        self.assertIn("reporting currency", table)
+
+    def test_bank_only_table_has_no_free_cash_flow_column(self) -> None:
+        table = _detailed_company_summaries(self.state(("selected", [self.company("JPM", profile="financial")])))
+        self.assertNotIn("Free cash flow", table)
+        mixed = _detailed_company_summaries(self.state(("portfolio", [self.company("AMZN"), self.company("JPM", profile="financial")])))
+        self.assertIn("not applicable (bank)", mixed)
+
+    def test_model_written_table_is_replaced(self) -> None:
+        state = self.state(("selected", [self.company("AMZN")]))
+        old = "intro\n\n## Detailed Company Summaries\n\n| Holding |\n|---|\n| AMZN |\n| JPM |"
+        result = _replace_detailed_company_summaries(old, _detailed_company_summaries(state))
+        self.assertEqual(self.row_symbols(result), ["AMZN"])
+        self.assertEqual(result.count("## Detailed Company Summaries"), 1)
 
 
 if __name__ == "__main__":

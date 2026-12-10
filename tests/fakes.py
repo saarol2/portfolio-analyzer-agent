@@ -35,11 +35,11 @@ CSV = (
 )
 SECTORS = {
     "AAA": "Technology", "BBB.ST": "Industrials", "CCC.HE": "Consumer", "PEER": "Technology",
-    "SAMEIND": "Technology", "OILCO": "Energy",
+    "SAMEIND": "Technology", "OILCO": "Energy", "RIVAL.ST": "Industrials",
 }
 INDUSTRIES = {
     "AAA": "Software", "BBB.ST": "Machinery", "CCC.HE": "Apparel", "PEER": "Software",
-    "SAMEIND": "Semiconductors", "OILCO": "Oil & Gas",
+    "SAMEIND": "Semiconductors", "OILCO": "Oil & Gas", "RIVAL.ST": "Machinery",
 }
 DAYS = [date(2025, 6, 1) + timedelta(days=i) for i in range(120)]
 
@@ -180,6 +180,7 @@ def make_data(
     prices, fundamentals, news = FakePrices(), FakeFundamentals(), FakeNews(news_fails, sparse_news)
     kwargs.setdefault("statements_provider", FakeStatements())
     kwargs.setdefault("research_client", FakeResearch())
+    kwargs.setdefault("sleep", lambda _s: None)
     service = MarketDataService(
         price_provider=prices, fx_provider=prices,
         fundamentals_provider=fundamentals, news_provider=news, **kwargs,
@@ -251,6 +252,10 @@ class ScriptedLlm(BaseLlm):
     def _plan(role: str, text: str, system_text: str = "") -> list[tuple[str, dict]]:
         request = {"request": text}
         if role == "Portfolio Manager":
+            if "in-depth" in text or "in depth" in text:
+                return [("financial_analyst", request)]
+            if "best" in text:
+                return [("financial_analyst", request)]
             if "halve" in text:
                 change = {"symbol": "AAA", "action": "change_percent", "value": "-50"}
                 return [("create_scenario", {"description": "Halve AAA", "changes": [change]}),
@@ -276,6 +281,10 @@ class ScriptedLlm(BaseLlm):
             return [("get_portfolio_risk", {"scenario_id": ""})]
         if role == "Financial Analyst":
             if "producing one section of a concise" in system_text:
+                return [("get_financial_analysis", {"symbols": [], "detail": "summary"})]
+            if "in-depth" in text or "in depth" in text:
+                return [("get_financial_analysis", {"symbols": ["AAA"], "detail": "detailed"})]
+            if "best" in text:
                 return [("get_financial_analysis", {"symbols": [], "detail": "summary"})]
             if "explain" in text or "why" in text:
                 return [("research_financial_development", {

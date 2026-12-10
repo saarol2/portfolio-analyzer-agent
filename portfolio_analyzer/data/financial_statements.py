@@ -28,7 +28,9 @@ STATEMENT_ROWS = frozenset(
         "Total Debt", "Cash Cash Equivalents And Short Term Investments",
         "Cash And Cash Equivalents", "Stockholders Equity", "Common Stock Equity",
         "Invested Capital", "Current Assets", "Current Liabilities",
-        "Tangible Book Value", "Total Assets",
+        "Tangible Book Value", "Total Assets", "Gross Profit", "Total Unusual Items",
+        "Selling General And Administration", "Research And Development",
+        "Depreciation And Amortization",
     }
 )
 

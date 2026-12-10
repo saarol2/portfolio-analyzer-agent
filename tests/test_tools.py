@@ -338,14 +338,15 @@ class FinancialToolTests(unittest.TestCase):
         self.assertEqual(assessment["yahoo_classification_evidence"], "same_sector_only")
         self.assertEqual(assessment["assessed_relationship"], "broader_industry_peer")
 
-    def test_peer_in_a_different_sector_is_rejected_with_a_reason(self) -> None:
+    def test_peer_in_a_different_sector_is_kept_with_a_caveat(self) -> None:
         result = self.compare("AAA", [peer("OILCO"), peer("PEER")])
 
-        self.assertEqual([a["ticker"] for a in result["peer_assessments"]], ["PEER"])
-        rejected = result["rejected_candidates"][0]
-        self.assertEqual(rejected["ticker"], "OILCO")
-        self.assertIn("different sector", rejected["reason"])
-        self.assertNotIn("OILCO", {c["provider_symbol"] for c in result["profiles"]})
+        assessments = {a["ticker"]: a for a in result["peer_assessments"]}
+        self.assertEqual(set(assessments), {"OILCO", "PEER"})
+        self.assertEqual(assessments["OILCO"]["assessed_relationship"], "broader_industry_peer")
+        self.assertIn("different sector", assessments["OILCO"]["classification_caveat"])
+        self.assertIsNone(assessments["PEER"]["classification_caveat"])
+        self.assertEqual(result["rejected_candidates"], [])
 
     def test_rejects_malformed_unsupported_or_unjustified_suggestions(self) -> None:
         cases = {
@@ -366,7 +367,9 @@ class FinancialToolTests(unittest.TestCase):
         self.assertEqual([a["ticker"] for a in result["peer_assessments"]], ["PEER"])
         rejected = result["rejected_candidates"][0]
         self.assertEqual(rejected["ticker"], "BAD")
-        self.assertIn("NOT a verified competitor", rejected["reason"])
+        self.assertEqual(rejected["reason_code"], "no_data_retrieved")
+        self.assertIn("No data for BAD", rejected["reason"])
+        self.assertIn("not a statement about whether the company is a competitor", rejected["reason"])
         self.assertNotIn("BAD", {c["provider_symbol"] for c in result["profiles"]})
 
     def test_subject_must_be_a_portfolio_holding(self) -> None:

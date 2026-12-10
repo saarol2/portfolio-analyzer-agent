@@ -1,6 +1,7 @@
 """Provider-neutral daily price history contracts and Yahoo Finance adapter."""
 
 import math
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -100,12 +101,21 @@ class YahooFinanceProvider:
     def __init__(
         self,
         ticker_factory: Callable[[str], _YahooTicker] | None = None,
+        *,
+        attempts: int = 3,
+        retry_delay_seconds: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if ticker_factory is None:
             import yfinance
 
             ticker_factory = yfinance.Ticker
+        if attempts < 1:
+            raise ValueError("attempts must be at least 1.")
         self._ticker_factory = ticker_factory
+        self._attempts = attempts
+        self._retry_delay = retry_delay_seconds
+        self._sleep = sleep
 
     def get_price_history(
         self,
@@ -251,16 +261,42 @@ class YahooFinanceProvider:
         period: str,
         interval: str,
     ) -> pd.DataFrame:
-        frame = self._ticker_factory(symbol).history(
-            period=period,
-            interval=interval,
-            auto_adjust=False,
+        """Download a price frame, retrying transient failures.
+
+        Yahoo sometimes returns an empty frame or raises for a valid ticker for a
+        moment (a ticker that failed once can work on the next call), so empty
+        results and provider exceptions are retried with a growing delay. Nothing
+        is substituted: if every attempt fails, the error says how many were made
+        and whether the provider answered with no data or with an error.
+        """
+        last_error: Exception | None = None
+        for attempt in range(1, self._attempts + 1):
+            if attempt > 1:
+                self._sleep(self._retry_delay * (attempt - 1))
+            try:
+                frame = self._ticker_factory(symbol).history(
+                    period=period,
+                    interval=interval,
+                    auto_adjust=False,
+                )
+            except ValueError:
+                raise
+            except Exception as error:  # yfinance and requests raise many unrelated types
+                last_error = error
+                continue
+            if not frame.empty:
+                return frame
+            last_error = None
+        if last_error is not None:
+            raise MarketDataError(
+                f"Yahoo Finance request for {symbol!r} failed after {self._attempts} attempt(s) "
+                f"({type(last_error).__name__}: {last_error}); this looks like a temporary "
+                "service problem, so retrying later may work."
+            ) from last_error
+        raise MarketDataUnavailable(
+            f"Yahoo Finance returned no price history for {symbol!r} in {self._attempts} attempt(s); "
+            "the ticker may be invalid, delisted or temporarily unavailable. No data was substituted."
         )
-        if frame.empty:
-            raise MarketDataUnavailable(
-                f"Yahoo Finance returned no price history for {symbol!r}."
-            )
-        return frame
 
 
 def current_fx_rates_to_base(

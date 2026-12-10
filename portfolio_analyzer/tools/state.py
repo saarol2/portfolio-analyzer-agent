@@ -29,6 +29,7 @@ RISK_FINDINGS = "risk_findings"
 # each other's list.
 NEWS_SOURCES = "sources_news"
 RESEARCH_SOURCES = "sources_research"
+SUMMARY_LOG = "summary_log"  # companies each financial analysis covered, for the summary table
 RESEARCH_LOG = "research_log"  # one entry per research call: topic, label ceilings, supporting sources
 
 
@@ -93,13 +94,15 @@ def load_provider_symbols(state: Mapping[str, Any]) -> dict[HoldingKey, str]:
 
 
 def save_scenario(
-    state: Any, scenario_id: str, description: str, portfolio: Portfolio
+    state: Any, scenario_id: str, description: str, portfolio: Portfolio,
+    price_changes_percent: Mapping[str, Decimal] | None = None,
 ) -> None:
     # Assign a new dict so ADK records the change in the event's state delta.
     scenarios = dict(state.get(SCENARIOS) or {})
     scenarios[scenario_id] = {
         "description": description,
         "holdings": _holdings_to_json(portfolio),
+        "price_changes_percent": {k: str(v) for k, v in (price_changes_percent or {}).items()},
     }
     state[SCENARIOS] = scenarios
 
@@ -111,6 +114,12 @@ def load_scenario(state: Mapping[str, Any], scenario_id: str) -> tuple[str, Port
         raise KeyError(f"Unknown scenario {scenario_id!r}. Known scenarios: {known}.")
     entry = scenarios[scenario_id]
     return entry["description"], _holdings_from_json(entry["holdings"])
+
+
+def load_scenario_price_changes(state: Mapping[str, Any], scenario_id: str) -> dict[str, Decimal]:
+    """Assumed instantaneous price moves (percent, per symbol) stored with a scenario."""
+    entry = (state.get(SCENARIOS) or {}).get(scenario_id) or {}
+    return {k: Decimal(v) for k, v in (entry.get("price_changes_percent") or {}).items()}
 
 
 def holding_ticker(state: Mapping[str, Any], text: str) -> str | None:
@@ -139,13 +148,20 @@ def describe_portfolio(state: Mapping[str, Any]) -> str:
     scenarios = state.get(SCENARIOS) or {}
     if scenarios:
         lines.append("Hypothetical scenarios (the real portfolio is unchanged):")
-        lines.extend(f"- {sid}: {s['description']}" for sid, s in scenarios.items())
+        for sid, s in scenarios.items():
+            shocks = ", ".join(f"{k} {v}%" for k, v in (s.get("price_changes_percent") or {}).items())
+            lines.append(f"- {sid}: {s['description']}" + (f" (assumed instantaneous price changes: {shocks})" if shocks else ""))
     return "\n".join(lines)
 
 
 def record_sources(state: Any, key: str, urls: list[str]) -> None:
     """Remember URLs a tool returned (assign a new list so ADK records the change)."""
     state[key] = sorted({*(state.get(key) or []), *urls})
+
+
+def record_summary(state: Any, scope: str, companies: list[dict[str, Any]]) -> None:
+    """Remember which companies an analysis covered (assign a new list so ADK records the change)."""
+    state[SUMMARY_LOG] = [*(state.get(SUMMARY_LOG) or []), {"scope": scope, "companies": companies}]
 
 
 def record_research(state: Any, entry: dict[str, Any]) -> None:

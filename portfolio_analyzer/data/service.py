@@ -7,6 +7,7 @@ conversation can never see another conversation's data. Every result reports
 whether it came from the cache or was freshly retrieved, and when.
 """
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Generic, Mapping, TypeVar
@@ -18,11 +19,12 @@ from .financial_statements import (
 )
 from .fundamentals import (
     CompanyFundamentals,
+    FundamentalsError,
     FundamentalsProvider,
     YahooFinanceFundamentalsProvider,
 )
 from .market_data import FXRateProvider, PriceHistoryProvider, YahooFinanceProvider
-from .news import CompanyNews, NewsProvider, YahooFinanceNewsProvider
+from .news import CompanyNews, NewsDataError, NewsProvider, YahooFinanceNewsProvider
 from .portfolio import Portfolio
 from .research import Evidence, ResearchClient, WebClient
 from .snapshot import AnalysisSnapshot, HoldingKey, build_analysis_snapshot
@@ -43,7 +45,9 @@ class AnalysisDataUnavailable(RuntimeError):
         )
         super().__init__(
             "Cannot calculate portfolio analytics because required market "
-            f"data is unavailable: {details}"
+            f"data is unavailable: {details}. Retrieval was already retried; no data was "
+            "substituted. A temporary failure may clear on a later attempt, so retry the "
+            "request once (after refresh_market_data) before concluding that analysis is unavailable."
         )
 
 
@@ -78,6 +82,9 @@ class MarketDataService:
         clock: Callable[[], datetime] | None = None,
         period: str = "1y",
         interval: str = "1d",
+        retries: int = 1,
+        retry_delay_seconds: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         yahoo = None
         if price_provider is None or fx_provider is None:
@@ -92,6 +99,9 @@ class MarketDataService:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.period = period
         self.interval = interval
+        self._retries = retries
+        self._retry_delay = retry_delay_seconds
+        self._sleep = sleep
         self._cache: dict[tuple[str, str, str], tuple[object, datetime]] = {}
 
     def get_snapshot(
@@ -191,6 +201,25 @@ class MarketDataService:
                 from_cache=True,
                 age_minutes=(now - cached[1]).total_seconds() / 60,
             )
-        value = fetch()
+        value = self._fetch_with_retry(kind, fetch)
         self._cache[key] = (value, now)
         return Retrieved(value=value, fetched_at=now, from_cache=False, age_minutes=0.0)
+
+    def _fetch_with_retry(self, kind: str, fetch: Callable[[], T]) -> T:
+        """Retry once-failed fundamentals, statements and news lookups.
+
+        Yahoo's info and statement endpoints fail intermittently, so a single
+        failure is not treated as final. Failures are never cached, and prices
+        (already retried per symbol), research and permanent input errors are not
+        retried here.
+        """
+        if kind not in ("fundamentals", "statements", "news"):
+            return fetch()
+        for attempt in range(self._retries + 1):
+            try:
+                return fetch()
+            except (FundamentalsError, NewsDataError):
+                if attempt == self._retries:
+                    raise
+                self._sleep(self._retry_delay * (attempt + 1))
+        raise AssertionError("unreachable")

@@ -59,7 +59,7 @@ class YahooFinanceProviderTests(unittest.TestCase):
         ticker = Mock()
         ticker.history.return_value = frame
 
-        result = YahooFinanceProvider(lambda _: ticker).get_price_history("AAA")
+        result = YahooFinanceProvider(lambda _: ticker, sleep=lambda _s: None).get_price_history("AAA")
 
         self.assertEqual(len(result.bars), 1)
         self.assertEqual(result.bars[0].adjusted_close, None)
@@ -76,7 +76,7 @@ class YahooFinanceProviderTests(unittest.TestCase):
         ticker.history.return_value = pd.DataFrame()
 
         with self.assertRaises(MarketDataUnavailable):
-            YahooFinanceProvider(lambda _: ticker).get_price_history("UNKNOWN")
+            YahooFinanceProvider(lambda _: ticker, sleep=lambda _s: None).get_price_history("UNKNOWN")
 
     def test_raises_when_close_column_is_missing(self) -> None:
         ticker = Mock()
@@ -86,7 +86,7 @@ class YahooFinanceProviderTests(unittest.TestCase):
         )
 
         with self.assertRaises(MarketDataError) as error:
-            YahooFinanceProvider(lambda _: ticker).get_price_history("AAA")
+            YahooFinanceProvider(lambda _: ticker, sleep=lambda _s: None).get_price_history("AAA")
 
         self.assertIn("no Close column", str(error.exception))
 
@@ -100,7 +100,7 @@ class YahooFinanceProviderTests(unittest.TestCase):
                 )
 
                 with self.assertRaises(MarketDataError):
-                    YahooFinanceProvider(lambda _: ticker).get_price_history("AAA")
+                    YahooFinanceProvider(lambda _: ticker, sleep=lambda _s: None).get_price_history("AAA")
 
     def test_requires_a_non_empty_provider_symbol(self) -> None:
         with self.assertRaises(ValueError):
