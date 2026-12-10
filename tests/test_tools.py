@@ -95,6 +95,46 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
 
 
+class PortfolioValuationToolTests(unittest.TestCase):
+    def test_returns_total_and_holding_values_without_fundamentals(self) -> None:
+        data, prices, fundamentals, _ = make_data()
+
+        result = tool(make_manager_tools(data), "get_portfolio_valuation")(context())
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["base_currency"], "EUR")
+        self.assertIn("Excludes dividends and cash balances", result["valuation_note"])
+        self.assertIn("not total return", result["valuation_note"])
+        self.assertAlmostEqual(
+            result["total_market_value_base"],
+            round(sum(h["market_value_base"] for h in result["holdings"]), 2),
+            delta=0.02,
+        )
+        self.assertEqual(
+            {(h["symbol"], h["exchange"]) for h in result["holdings"]},
+            {("AAA", "NASDAQ"), ("BBB", "SFB"), ("CCC", "HEL")},
+        )
+        self.assertTrue(all(h["price_date"] for h in result["holdings"]))
+        self.assertEqual(result["data_retrieval"]["retrieval"], "fresh")
+        self.assertEqual(fundamentals.calls, [])
+        self.assertEqual(set(prices.calls), {"AAA", "BBB.ST", "CCC.HE", "USDEUR", "SEKEUR"})
+
+    def test_reports_missing_price_data_as_an_error(self) -> None:
+        data, prices, *_ = make_data()
+        original = prices.get_price_history
+
+        def missing_price(symbol, **kwargs):
+            if symbol == "AAA":
+                raise MarketDataUnavailable("no prices for AAA")
+            return original(symbol, **kwargs)
+
+        prices.get_price_history = missing_price
+        result = tool(make_manager_tools(data), "get_portfolio_valuation")(context())
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn("no prices for AAA", result["message"])
+
+
 class RiskToolTests(unittest.TestCase):
     def test_portfolio_risk_is_calculated_in_python(self) -> None:
         data, *_ = make_data()

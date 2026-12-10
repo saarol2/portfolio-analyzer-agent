@@ -6,8 +6,9 @@ from typing import Callable
 
 from google.adk.tools import ToolContext
 
-from ..data.service import MarketDataService
+from ..analytics.metrics import PortfolioAnalyticsError, calculate_valuation
 from ..data.portfolio import Portfolio
+from ..data.service import AnalysisDataUnavailable, MarketDataService
 from . import state as st
 
 ACTIONS = ("set_quantity", "change_percent", "remove")
@@ -65,6 +66,66 @@ def apply_changes(
 
 
 def make_manager_tools(data: MarketDataService) -> list[Callable]:
+    def get_portfolio_valuation(tool_context: ToolContext) -> dict:
+        """Calculate current portfolio market value without running risk analysis.
+
+        Uses each holding's latest daily close and current FX rate to the
+        portfolio base currency. Returns the total and per-holding values.
+        """
+        state = tool_context.state
+        if not st.has_portfolio(state):
+            return {"status": "error", "message": "No portfolio is loaded."}
+        try:
+            snapshot = data.get_snapshot(
+                state[st.CONVERSATION_ID],
+                st.load_portfolio(state),
+                st.load_provider_symbols(state),
+                state[st.BASE_CURRENCY],
+            )
+            valuation = calculate_valuation(
+                snapshot.value.portfolio,
+                snapshot.value.price_histories,
+                snapshot.value.current_fx_rates_to_base,
+                base_currency=snapshot.value.base_currency,
+            )
+        except (AnalysisDataUnavailable, PortfolioAnalyticsError) as error:
+            return {"status": "error", "message": str(error)}
+        return {
+            "status": "ok",
+            "base_currency": valuation.base_currency,
+            "total_market_value_base": round(
+                float(valuation.total_market_value_base), 2
+            ),
+            "valuation_note": (
+                "Point-in-time market value of the listed share quantities at "
+                "the latest daily closes. Excludes dividends and cash balances; "
+                "this is not total return."
+            ),
+            "holdings": [
+                {
+                    "symbol": holding.symbol,
+                    "exchange": holding.exchange,
+                    "quantity": str(holding.quantity),
+                    "currency": holding.currency,
+                    "latest_close_local": round(
+                        float(holding.latest_close_local), 4
+                    ),
+                    "market_value_local": round(
+                        float(holding.market_value_local), 2
+                    ),
+                    "market_value_base": round(
+                        float(holding.market_value_base), 2
+                    ),
+                    "price_date": snapshot.value.price_histories[
+                        (holding.symbol, holding.exchange)
+                    ].latest.date.isoformat(),
+                }
+                for holding in valuation.holdings
+            ],
+            "data_retrieval": snapshot.metadata(),
+            "warnings": list(snapshot.value.warnings),
+        }
+
     def get_portfolio_overview(tool_context: ToolContext) -> dict:
         """Show the loaded portfolio, hypothetical scenarios and saved findings.
 
@@ -134,4 +195,9 @@ def make_manager_tools(data: MarketDataService) -> list[Callable]:
         removed = data.invalidate(tool_context.state[st.CONVERSATION_ID])
         return {"status": "ok", "cleared_cache_entries": removed}
 
-    return [get_portfolio_overview, create_scenario, refresh_market_data]
+    return [
+        get_portfolio_valuation,
+        get_portfolio_overview,
+        create_scenario,
+        refresh_market_data,
+    ]

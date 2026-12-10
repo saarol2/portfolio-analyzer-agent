@@ -59,7 +59,12 @@ class AgentTreeTests(unittest.TestCase):
 
     def test_manager_has_no_analysis_tools_of_its_own(self) -> None:
         own = {t.__name__ for t in self.manager.tools if not isinstance(t, AgentTool)}
-        self.assertEqual(own, {"get_portfolio_overview", "create_scenario", "refresh_market_data"})
+        self.assertEqual(own, {
+            "get_portfolio_valuation",
+            "get_portfolio_overview",
+            "create_scenario",
+            "refresh_market_data",
+        })
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
@@ -90,6 +95,18 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("risk_analyst", "get_portfolio_risk"), self.pairs(result))
         self.assertFalse({"financial_analyst", "news_analyst"} & {a for a, _ in self.pairs(result)})
         self.assertIn("risk_analyst:ok", result.text)
+
+    async def test_total_value_question_uses_direct_valuation_tool(self) -> None:
+        chat = await self.chat()
+
+        result = await chat.ask("What is the total value of my portfolio?")
+
+        self.assertEqual(
+            self.pairs(result),
+            [("portfolio_manager", "get_portfolio_valuation")],
+        )
+        self.assertEqual(result.agents_consulted, [])
+        self.assertIn("get_portfolio_valuation:ok", result.text)
 
     async def test_competitor_question_goes_to_financial_analyst_only(self) -> None:
         chat = await self.chat()

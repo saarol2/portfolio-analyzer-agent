@@ -255,6 +255,8 @@ class ScriptedLlm(BaseLlm):
                 change = {"symbol": "AAA", "action": "change_percent", "value": "-50"}
                 return [("create_scenario", {"description": "Halve AAA", "changes": [change]}),
                         ("risk_analyst", {"request": "compare scenario s1 with the real portfolio"})]
+            if "total value" in text or "portfolio value" in text:
+                return [("get_portfolio_valuation", {})]
             if "refresh" in text:
                 return [("refresh_market_data", {}), ("risk_analyst", request)]
             if "comprehensive" in text or "analyze" in text:
