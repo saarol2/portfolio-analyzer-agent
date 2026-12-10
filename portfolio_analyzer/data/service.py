@@ -21,7 +21,13 @@ from .fundamentals import (
     FundamentalsProvider,
     YahooFinanceFundamentalsProvider,
 )
-from .market_data import FXRateProvider, PriceHistoryProvider, YahooFinanceProvider
+from .benchmarks import Benchmark, BenchmarkData
+from .market_data import (
+    FXRateProvider,
+    MarketDataError,
+    PriceHistoryProvider,
+    YahooFinanceProvider,
+)
 from .news import CompanyNews, NewsProvider, YahooFinanceNewsProvider
 from .portfolio import Portfolio
 from .research import Evidence, ResearchClient, WebClient
@@ -45,6 +51,10 @@ class AnalysisDataUnavailable(RuntimeError):
             "Cannot calculate portfolio analytics because required market "
             f"data is unavailable: {details}"
         )
+
+
+class BenchmarkDataUnavailable(RuntimeError):
+    """Raised when a benchmark's price or FX history cannot be retrieved."""
 
 
 @dataclass(frozen=True)
@@ -93,6 +103,7 @@ class MarketDataService:
         self.period = period
         self.interval = interval
         self._cache: dict[tuple[str, str, str], tuple[object, datetime]] = {}
+        self._charts: dict[str, list[object]] = {}
 
     def get_snapshot(
         self,
@@ -100,8 +111,14 @@ class MarketDataService:
         portfolio: Portfolio,
         provider_symbols: Mapping[HoldingKey, str],
         base_currency: str,
+        period: str | None = None,
     ) -> Retrieved[AnalysisSnapshot]:
-        """Prices and FX rates for the original portfolio's holdings."""
+        """Prices and FX rates for the original portfolio's holdings.
+
+        ``period`` overrides the service's default lookback; each period is
+        cached separately.
+        """
+        period = period or self.period
 
         def fetch() -> AnalysisSnapshot:
             snapshot = build_analysis_snapshot(
@@ -110,14 +127,50 @@ class MarketDataService:
                 provider_symbols=provider_symbols,
                 price_provider=self._price_provider,
                 fx_provider=self._fx_provider,
-                period=self.period,
+                period=period,
                 interval=self.interval,
             )
             if snapshot.issues:
                 raise AnalysisDataUnavailable(snapshot)
             return snapshot
 
-        return self._get(conversation_id, "snapshot", "portfolio", fetch)
+        return self._get(conversation_id, "snapshot", f"portfolio:{period}", fetch)
+
+    def get_benchmark_data(
+        self,
+        conversation_id: str,
+        benchmark: Benchmark,
+        base_currency: str,
+        period: str,
+    ) -> Retrieved[BenchmarkData]:
+        """Benchmark prices plus FX to the base currency (when they differ)."""
+
+        def fetch() -> BenchmarkData:
+            try:
+                history = self._price_provider.get_price_history(
+                    benchmark.symbol, period=period, interval=self.interval
+                )
+                fx_history = None
+                if benchmark.currency != base_currency.upper():
+                    fx_history = self._fx_provider.get_fx_rate_history(
+                        benchmark.currency,
+                        base_currency.upper(),
+                        period=period,
+                        interval=self.interval,
+                    )
+            except MarketDataError as error:
+                raise BenchmarkDataUnavailable(
+                    f"Benchmark data for {benchmark.name} ({benchmark.symbol}) is "
+                    f"unavailable: {error}"
+                ) from error
+            return BenchmarkData(benchmark, history, fx_history)
+
+        return self._get(
+            conversation_id,
+            "benchmark",
+            f"{benchmark.key}:{base_currency.upper()}:{period}",
+            fetch,
+        )
 
     def get_fundamentals(
         self, conversation_id: str, provider_symbol: str
@@ -166,6 +219,17 @@ class MarketDataService:
             provider_symbol,
             lambda: provider.get_company_news(provider_symbol),
         )
+
+    def add_chart_data(self, conversation_id: str, item: object) -> None:
+        """Queue daily series for the application to draw after the turn.
+
+        Kept apart from the cache and from ADK session state so the daily data
+        never reaches the model; ``take_chart_data`` hands it over once.
+        """
+        self._charts.setdefault(conversation_id, []).append(item)
+
+    def take_chart_data(self, conversation_id: str) -> list[object]:
+        return self._charts.pop(conversation_id, [])
 
     def invalidate(self, conversation_id: str) -> int:
         """Drop everything cached for a conversation; returns entries removed."""

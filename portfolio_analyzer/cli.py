@@ -117,6 +117,10 @@ async def run_session(
                 + ", ".join(result.unverified_links),
                 style="yellow",
             )
+        for chart in result.charts:
+            write(f"Chart: {chart.caption}\n  saved to {chart.path}", style="cyan")
+        for message in result.chart_errors:
+            write(message, style="yellow")
         if show_trace:
             write(format_trace(result), style="dim")
 

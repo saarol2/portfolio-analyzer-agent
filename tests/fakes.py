@@ -56,6 +56,11 @@ class FakePrices:
             "AAA": _series(1, 120, 0.02),
             "BBB.ST": _series(2, 210, 0.012),
             "CCC.HE": _series(3, 5.5, 0.015),
+            # Benchmarks: SPY is quoted in USD, the rest in EUR (no FX needed).
+            "SPY": _series(6, 500, 0.008),
+            "IMEU.AS": _series(7, 30, 0.009),
+            "^OMXH25": _series(8, 4500, 0.01),
+            "^OMXHGI": _series(9, 12000, 0.01),
         }
 
     def get_price_history(self, symbol, *, period="1y", interval="1d"):
@@ -255,6 +260,8 @@ class ScriptedLlm(BaseLlm):
                 change = {"symbol": "AAA", "action": "change_percent", "value": "-50"}
                 return [("create_scenario", {"description": "Halve AAA", "changes": [change]}),
                         ("risk_analyst", {"request": "compare scenario s1 with the real portfolio"})]
+            if "benchmark" in text:
+                return [("risk_analyst", request)]
             if "total value" in text or "portfolio value" in text:
                 return [("get_portfolio_valuation", {})]
             if "refresh" in text:
@@ -271,6 +278,8 @@ class ScriptedLlm(BaseLlm):
                 return [("risk_analyst", request)]
             return []
         if role == "Risk Analyst":
+            if "benchmark" in text:
+                return [("compare_to_benchmark", {"benchmark": "sp500", "period": "1y"})]
             if "scenario s1" in text:
                 return [("compare_scenario_risk", {"scenario_id": "s1"})]
             return [("get_portfolio_risk", {"scenario_id": ""})]

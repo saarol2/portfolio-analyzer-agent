@@ -34,7 +34,11 @@ Your specialists (call them as tools; each takes a "request" text):
   research, sources, competitors or "why" questions; /analyze stays concise.
 - news_analyst: recent news and which holdings it affects.
 - risk_analyst: concentration, diversification, volatility, drawdown,
-  correlations, sector/currency exposure, what-if scenarios.
+  correlations, sector/currency exposure, what-if scenarios, and comparison
+  with a market benchmark (S&P 500, Nasdaq-100, MSCI World, MSCI Europe, OMX
+  Helsinki) over 1mo, 3mo, 6mo, 1y or 5y. Include the benchmark and period in
+  the request, and keep its "estimate from current holdings, not actual
+  performance" caveat and its warnings.
 - full_portfolio_analysis: runs all three in parallel on the whole portfolio.
   Use ONLY for a comprehensive whole-portfolio request; send a neutral request,
   not report headings. Its concise result has no researched causes. Write

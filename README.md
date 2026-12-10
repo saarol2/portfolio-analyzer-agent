@@ -37,7 +37,7 @@ portfolio_manager (LlmAgent, talks to the user)
  ├─ tools: get_portfolio_overview, create_scenario, refresh_market_data
  ├─ AgentTool → financial_analyst : get_company_fundamentals, compare_companies
  ├─ AgentTool → news_analyst      : get_company_news
- ├─ AgentTool → risk_analyst      : get_portfolio_risk, compare_scenario_risk
+ ├─ AgentTool → risk_analyst      : get_portfolio_risk, compare_scenario_risk, compare_to_benchmark
  └─ AgentTool → full_portfolio_analysis (SequentialAgent)
         ├─ ParallelAgent: financial_analyst | news_analyst | risk_analyst
         └─ findings_collector (deterministic: returns all three findings)

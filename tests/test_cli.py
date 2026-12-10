@@ -22,7 +22,9 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
 
     async def run_lines(self, lines, csv=None, trace=False, terminal=False):
         data, *_ = make_data()
-        chat = PortfolioChat(model=ScriptedLlm(), data=data)
+        chat = PortfolioChat(
+            model=ScriptedLlm(), data=data, chart_dir=Path(self.dir.name) / "charts"
+        )
         feed, buffer = iter(lines), io.StringIO()
         console = Console(file=buffer, force_terminal=terminal, width=300, color_system=None)
 
@@ -47,6 +49,18 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
         _, output = await self.run_lines(["/analyze", "/exit"], trace=True)
         self.assertIn("portfolio_manager -> full_portfolio_analysis", output)
         self.assertIn("risk_analyst -> get_portfolio_risk", output)
+
+    async def test_benchmark_chart_is_saved_and_its_exact_dates_are_shown(self) -> None:
+        _, output = await self.run_lines(["compare with the benchmark", "/exit"])
+
+        self.assertIn("Chart: S&P 500 (SPY), 01.06.2025–28.09.2025, 120 trading days, EUR", output)
+        saved = list((Path(self.dir.name) / "charts").glob("*.png"))
+        self.assertEqual([p.name for p in saved], ["benchmark_SPY_1y_2025-09-28.png"])
+        self.assertIn(str(saved[0]), output.replace("\n", ""))
+
+    async def test_no_chart_lines_for_ordinary_questions(self) -> None:
+        _, output = await self.run_lines(["What is the volatility of AAA?", "/exit"])
+        self.assertNotIn("Chart:", output)
 
     async def test_help_and_new_commands(self) -> None:
         _, output = await self.run_lines(["/help", "/new", "/exit"])

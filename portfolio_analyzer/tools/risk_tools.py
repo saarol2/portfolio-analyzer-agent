@@ -5,17 +5,37 @@ from typing import Callable
 
 from google.adk.tools import ToolContext
 
+from ..analytics.benchmark import BenchmarkChartData, calculate_benchmark_comparison
 from ..analytics.metrics import (
     PortfolioAnalyticsError,
     PortfolioRisk,
     PortfolioValuation,
     calculate_analysis,
+    calculate_valuation,
+)
+from ..data.benchmarks import (
+    PERIOD_DAYS,
+    BenchmarkError,
+    normalize_period,
+    resolve_benchmark,
 )
 from ..data.fundamentals import FundamentalsError
-from ..data.service import AnalysisDataUnavailable, MarketDataService
+from ..data.market_data import dated_fx_rates_to_base
+from ..dates import format_period_fi
+from ..data.service import (
+    AnalysisDataUnavailable,
+    BenchmarkDataUnavailable,
+    MarketDataService,
+)
 from . import state as st
 
 NOT_REPORTED = "Not reported"
+ESTIMATE_NOTE = (
+    "The portfolio figures are an ESTIMATE: today's holdings at today's "
+    "weights applied to past prices. They are not the account's actual "
+    "historical performance (purchases, sales and timing are not modelled), "
+    "and past returns are not predictions."
+)
 HISTORICAL_ONLY = (
     "Historical observations only: these describe what happened in the period "
     "shown, using today's weights, and are not predictions of future risk or "
@@ -249,4 +269,144 @@ def make_risk_tools(data: MarketDataService) -> list[Callable]:
             "data_retrieval": retrieval,
         }
 
-    return [get_portfolio_risk, compare_scenario_risk]
+    def compare_to_benchmark(
+        benchmark: str, period: str, tool_context: ToolContext
+    ) -> dict:
+        """Compare the portfolio with a market benchmark over one period.
+
+        Everything is calculated in Python in the portfolio's base currency
+        (benchmark prices are converted with dated FX) on the dates shared by
+        every holding and the benchmark. The portfolio side is an ESTIMATE from
+        today's holdings at today's weights, not actual account performance.
+        Returns cumulative return, benchmark-relative return (portfolio minus
+        benchmark, in percentage points), annualized volatility and maximum
+        drawdown for both, the exact period used, the benchmark's return basis
+        (total return or price only), and warnings that must be passed on.
+
+        Args:
+            benchmark: One of "sp500" (S&P 500), "nasdaq100" (Nasdaq-100),
+                "msci_world" (MSCI World), "msci_europe" (MSCI Europe),
+                "omxh25" (OMX Helsinki 25, price index only) or
+                "omx_helsinki_gi" (OMX Helsinki all-share, total return).
+                Names and Yahoo tickers are also accepted.
+            period: One of "1mo", "3mo", "6mo", "1y" or "5y".
+        """
+        state = tool_context.state
+        try:
+            chosen = resolve_benchmark(benchmark)
+            lookback = normalize_period(period)
+            conversation_id = state[st.CONVERSATION_ID]
+            base_currency = state[st.BASE_CURRENCY]
+            snapshot = data.get_snapshot(
+                conversation_id,
+                st.load_portfolio(state),
+                st.load_provider_symbols(state),
+                base_currency,
+                period=lookback,
+            )
+            benchmark_data = data.get_benchmark_data(
+                conversation_id, chosen, base_currency, lookback
+            )
+            snap = snapshot.value
+            valuation = calculate_valuation(
+                snap.portfolio,
+                snap.price_histories,
+                snap.current_fx_rates_to_base,
+                base_currency=snap.base_currency,
+            )
+            fx_history = benchmark_data.value.fx_history
+            comparison = calculate_benchmark_comparison(
+                snap.portfolio,
+                valuation,
+                snap.price_histories,
+                snap.dated_fx_rates_to_base,
+                benchmark_data.value.price_history,
+                chosen.currency,
+                (
+                    dated_fx_rates_to_base(
+                        {chosen.currency: fx_history}, base_currency=snap.base_currency
+                    )[chosen.currency]
+                    if fx_history
+                    else None
+                ),
+                period_days=PERIOD_DAYS[lookback],
+            )
+        except (
+            BenchmarkError,
+            AnalysisDataUnavailable,
+            BenchmarkDataUnavailable,
+            PortfolioAnalyticsError,
+        ) as error:
+            return _error(error)
+
+        data.add_chart_data(
+            conversation_id,
+            BenchmarkChartData(
+                benchmark_name=chosen.name,
+                benchmark_symbol=chosen.symbol,
+                total_return=chosen.total_return,
+                period=lookback,
+                base_currency=comparison.base_currency,
+                series=comparison.series,
+            ),
+        )
+        warnings = list(comparison.warnings)
+        if not chosen.total_return:
+            warnings.append(
+                f"{chosen.name} is a price index and excludes dividends, while "
+                "the portfolio estimate includes them (dividend-adjusted "
+                "prices), so the relative return flatters the portfolio by "
+                "roughly the benchmark's dividend yield. Use a total-return "
+                "benchmark for a like-for-like comparison."
+            )
+        warnings += [f"Price data: {w}" for w in snap.warnings]
+        warnings += [f"Benchmark data: {w}" for w in benchmark_data.value.price_history.warnings]
+
+        def series(result) -> dict[str, float | None]:
+            return {
+                "cumulative_return_percent": _num(result.cumulative_return_percent),
+                "annualized_volatility_percent": _num(result.annualized_volatility_percent),
+                "maximum_drawdown_percent": _num(result.maximum_drawdown_percent),
+            }
+
+        return {
+            "status": "ok",
+            "base_currency": comparison.base_currency,
+            "benchmark": {
+                "key": chosen.key,
+                "name": chosen.name,
+                "yahoo_symbol": chosen.symbol,
+                "quote_currency": chosen.currency,
+                "return_basis": "total return (dividends reinvested)"
+                if chosen.total_return
+                else "price return only (excludes dividends)",
+                "description": chosen.description,
+            },
+            "requested_period": lookback,
+            "comparison_period": {
+                "start": _iso(comparison.start_date),
+                "end": _iso(comparison.end_date),
+                # Quote this, exactly, when giving the period.
+                "display": format_period_fi(comparison.start_date, comparison.end_date),
+                "trading_days": comparison.trading_days,
+                "return_observations": comparison.observations,
+                "frequency": data.interval,
+            },
+            "chart": "A chart of the rebased performance and drawdown is drawn "
+            "and shown to the user by the application; do not describe values "
+            "from it.",
+            "portfolio_estimate": series(comparison.portfolio),
+            "benchmark_result": series(comparison.benchmark),
+            "relative_return_percentage_points": _num(
+                comparison.relative_return_percentage_points
+            ),
+            "methodology": comparison.methodology,
+            "note": ESTIMATE_NOTE,
+            "warnings": warnings,
+            "data_retrieval": {
+                "portfolio_prices": snapshot.metadata(),
+                "benchmark_prices": benchmark_data.metadata(),
+            },
+        }
+
+    return [get_portfolio_risk, compare_scenario_risk, compare_to_benchmark]

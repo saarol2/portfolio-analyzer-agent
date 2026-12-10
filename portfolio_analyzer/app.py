@@ -14,11 +14,14 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from .agents import create_portfolio_manager
+from .analytics.benchmark import BenchmarkChartData
+from .charts import ChartDataError, ChartFile, render_benchmark_chart
 from .data.service import MarketDataService
 from .data.portfolio import load_portfolio_csv
 from .data.symbols import load_symbol_map, resolve_yahoo_symbols
 from .tools import state as st
 
+DEFAULT_CHART_DIR = Path(__file__).resolve().parents[1] / "charts"
 APP_NAME = "portfolio_analyzer"
 USER_ID = "portfolio_user"
 
@@ -56,6 +59,8 @@ class TurnResult:
     text: str
     calls: list[ToolCall] = field(default_factory=list)
     unverified_links: list[str] = field(default_factory=list)  # links no tool retrieved
+    charts: list[ChartFile] = field(default_factory=list)  # PNGs drawn after the turn
+    chart_errors: list[str] = field(default_factory=list)
 
     @property
     def agents_consulted(self) -> list[str]:
@@ -156,12 +161,41 @@ def _replace_detailed_company_summaries(text: str, table: str) -> str:
     return f"{remaining}\n\n{table}" if remaining else table
 
 
+def _render_charts(
+    items: list[object], directory: Path
+) -> tuple[list[ChartFile], list[str]]:
+    """Draw queued benchmark charts; one per benchmark and period (the last wins).
+
+    A drawing failure is reported, never raised: the analysis text is still valid.
+    """
+    latest = {
+        (item.benchmark_symbol, item.period): item
+        for item in items
+        if isinstance(item, BenchmarkChartData)
+    }
+    charts: list[ChartFile] = []
+    errors: list[str] = []
+    for item in latest.values():
+        try:
+            charts.append(render_benchmark_chart(item, directory))
+        except (ChartDataError, OSError) as error:
+            errors.append(f"Could not draw the {item.benchmark_name} chart: {error}")
+    return charts, errors
+
+
 class PortfolioChat:
-    def __init__(self, *, model: Any = None, data: MarketDataService | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        model: Any = None,
+        data: MarketDataService | None = None,
+        chart_dir: str | Path | None = None,
+    ) -> None:
         if model is None:
             from .llm import create_lehmus_model
 
             model = create_lehmus_model()
+        self.chart_dir = Path(chart_dir) if chart_dir else DEFAULT_CHART_DIR
         self.data = data or MarketDataService()
         self._trace = TraceRecorder()
         self._sessions = InMemorySessionService()
@@ -204,7 +238,10 @@ class PortfolioChat:
         if self._session_id is None:
             raise RuntimeError("Call start() with a portfolio CSV first.")
         first_call = len(self._trace.calls)
-        researched_before = len((await self.state()).get(st.RESEARCH_LOG) or [])
+        before = await self.state()
+        researched_before = len(before.get(st.RESEARCH_LOG) or [])
+        conversation_id = before.get(st.CONVERSATION_ID, "")
+        self.data.take_chart_data(conversation_id)  # drop leftovers from a failed turn
         text = ""
         async for event in self._runner.run_async(
             user_id=USER_ID,
@@ -228,4 +265,13 @@ class PortfolioChat:
             text = _replace_detailed_company_summaries(
                 text, _detailed_company_summaries(state)
             )
-        return TurnResult(text=text, calls=calls, unverified_links=unverified)
+        charts, chart_errors = _render_charts(
+            self.data.take_chart_data(conversation_id), self.chart_dir
+        )
+        return TurnResult(
+            text=text,
+            calls=calls,
+            unverified_links=unverified,
+            charts=charts,
+            chart_errors=chart_errors,
+        )

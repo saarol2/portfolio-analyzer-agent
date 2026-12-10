@@ -1,5 +1,6 @@
 """Deterministic portfolio valuation and historical risk calculations."""
 
+from bisect import bisect_right
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
@@ -235,29 +236,13 @@ def calculate_risk(
             raise PortfolioAnalyticsError(
                 f"Missing price history for {holding.symbol}/{holding.exchange}."
             )
-        daily_fx_rates = fx_rates_by_date.get(holding.currency)
-        prices: dict[date, float] = {}
-        for bar in history.bars:
-            if bar.adjusted_close is None:
-                raise PortfolioAnalyticsError(
-                    f"Missing adjusted close for {holding.symbol} on {bar.date}."
-                )
-            adjusted_close = _positive_float(
-                bar.adjusted_close,
-                name=f"Adjusted close for {holding.symbol} on {bar.date}",
-            )
-            if holding.currency == base_currency:
-                fx_rate = 1.0
-            else:
-                if daily_fx_rates is None or bar.date not in daily_fx_rates:
-                    raise PortfolioAnalyticsError(
-                        f"Missing dated FX rate for {holding.currency} on {bar.date}."
-                    )
-                fx_rate = _positive_float(
-                    daily_fx_rates[bar.date],
-                    name=f"FX rate for {holding.currency} on {bar.date}",
-                )
-            prices[bar.date] = adjusted_close * fx_rate
+        prices = adjusted_prices_in_base(
+            holding.symbol,
+            holding.currency,
+            history,
+            fx_rates_by_date.get(holding.currency),
+            base_currency,
+        )
 
         if not prices:
             raise PortfolioAnalyticsError(
@@ -323,6 +308,56 @@ def calculate_risk(
         correlations=correlations,
         warnings=tuple(warnings),
     )
+
+
+def adjusted_prices_in_base(
+    label: str,
+    currency: str,
+    history: PriceHistory,
+    daily_fx_rates: Mapping[date, FXRate] | None,
+    base_currency: str,
+    *,
+    max_fx_gap_days: int = 0,
+    fx_filled_dates: list[date] | None = None,
+) -> dict[date, float]:
+    """Dividend-adjusted closes converted to the base currency with dated FX.
+
+    Every bar needs an adjusted close and, for a non-base currency, an FX rate
+    for the same date; by default a gap raises. With ``max_fx_gap_days`` a missing
+    rate may instead be the most recent EARLIER rate no more than that many
+    calendar days old (never a later one); such dates are appended to
+    ``fx_filled_dates``. Anything older still raises.
+    """
+    fx_dates = sorted(daily_fx_rates) if daily_fx_rates and max_fx_gap_days else []
+    prices: dict[date, float] = {}
+    for bar in history.bars:
+        if bar.adjusted_close is None:
+            raise PortfolioAnalyticsError(
+                f"Missing adjusted close for {label} on {bar.date}."
+            )
+        adjusted_close = _positive_float(
+            bar.adjusted_close,
+            name=f"Adjusted close for {label} on {bar.date}",
+        )
+        if currency == base_currency:
+            fx_rate = 1.0
+        else:
+            rate_date = bar.date
+            if daily_fx_rates is None or bar.date not in daily_fx_rates:
+                index = bisect_right(fx_dates, bar.date) - 1
+                if index < 0 or (bar.date - fx_dates[index]).days > max_fx_gap_days:
+                    raise PortfolioAnalyticsError(
+                        f"Missing dated FX rate for {currency} on {bar.date}."
+                    )
+                rate_date = fx_dates[index]
+                if fx_filled_dates is not None:
+                    fx_filled_dates.append(bar.date)
+            fx_rate = _positive_float(
+                daily_fx_rates[rate_date],
+                name=f"FX rate for {currency} on {rate_date}",
+            )
+        prices[bar.date] = adjusted_close * fx_rate
+    return prices
 
 
 def _calculate_correlations(

@@ -1,5 +1,6 @@
 """Behavioural tests of the real ADK agent tree driven by a scripted LLM."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,7 +50,7 @@ class AgentTreeTests(unittest.TestCase):
         agents = self.agent_tools()
         self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "get_financial_analysis", "compare_companies", "research_financial_development"})
         self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news"})
-        self.assertEqual(tool_names(agents["risk_analyst"]), {"get_portfolio_risk", "compare_scenario_risk"})
+        self.assertEqual(tool_names(agents["risk_analyst"]), {"get_portfolio_risk", "compare_scenario_risk", "compare_to_benchmark"})
 
     def test_manager_instruction_separates_general_questions_from_portfolio_ones(self) -> None:
         from portfolio_analyzer.agents.manager import INSTRUCTION
@@ -78,7 +79,9 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def chat(self, *, llm=None, **data_kwargs):
         data, prices, fundamentals, news = make_data(**data_kwargs)
-        chat = PortfolioChat(model=llm or ScriptedLlm(), data=data)
+        chat = PortfolioChat(
+            model=llm or ScriptedLlm(), data=data, chart_dir=Path(self.dir.name) / "charts"
+        )
         await chat.start(self.csv)
         chat.providers = (prices, fundamentals, news)
         return chat
@@ -95,6 +98,36 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("risk_analyst", "get_portfolio_risk"), self.pairs(result))
         self.assertFalse({"financial_analyst", "news_analyst"} & {a for a, _ in self.pairs(result)})
         self.assertIn("risk_analyst:ok", result.text)
+
+    async def test_benchmark_question_goes_to_risk_analyst_benchmark_tool(self) -> None:
+        chat = await self.chat()
+
+        result = await chat.ask("How does my portfolio compare with the S&P 500 benchmark?")
+
+        self.assertEqual(result.agents_consulted, ["risk_analyst"])
+        self.assertEqual(
+            self.pairs(result),
+            [("portfolio_manager", "risk_analyst"), ("risk_analyst", "compare_to_benchmark")],
+        )
+        self.assertIn("risk_analyst:ok", result.text)
+
+    async def test_benchmark_chart_is_drawn_by_the_app_and_daily_data_stays_out_of_the_llm(self) -> None:
+        llm = ScriptedLlm()
+        chat = await self.chat(llm=llm)
+
+        result = await chat.ask("How does my portfolio compare with the S&P 500 benchmark?")
+
+        self.assertEqual(len(result.charts), 1)
+        self.assertTrue(result.charts[0].path.read_bytes().startswith(b"\x89PNG"))
+        self.assertEqual(result.chart_errors, [])
+        seen = dict(llm.tool_results)["compare_to_benchmark"]
+        self.assertEqual(seen["comparison_period"]["display"], "01.06.2025–28.09.2025")
+        self.assertEqual(seen["comparison_period"]["trading_days"], 120)
+        self.assertNotIn("series", seen)
+        self.assertLess(len(json.dumps(seen)), 6000)  # 120 daily points would be far larger
+        self.assertFalse(any(isinstance(v, list) and len(v) > 20 for v in seen.values()))
+        state = await chat.state()
+        self.assertLess(len(json.dumps(state, default=str)), 20000)
 
     async def test_total_value_question_uses_direct_valuation_tool(self) -> None:
         chat = await self.chat()
