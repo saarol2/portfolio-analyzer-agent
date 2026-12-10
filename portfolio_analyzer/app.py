@@ -22,6 +22,13 @@ from .tools import state as st
 APP_NAME = "portfolio_analyzer"
 USER_ID = "portfolio_user"
 
+SUMMARY_METRICS = (
+    ("Revenue growth", ("revenue_growth_fy", "revenue_growth_latest_quarter_yoy")),
+    ("Margin / ROE", ("operating_margin_ttm", "operating_margin_fy")),
+    ("Free cash flow", ("free_cash_flow_ttm", "free_cash_flow_fy")),
+    ("Valuation", ("trailing_pe", "forward_pe", "ev_to_ebitda_ttm")),
+)
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -55,6 +62,98 @@ class TurnResult:
         """Specialists the manager delegated to, in call order."""
         names = {"financial_analyst", "news_analyst", "risk_analyst", "full_portfolio_analysis"}
         return [c.tool for c in self.calls if c.agent == "portfolio_manager" and c.tool in names]
+
+
+def _metric_display(company: dict[str, Any], names: tuple[str, ...]) -> str:
+    figures = company.get("figures") or {}
+    by_name = {
+        figure["name"]: figure
+        for group in figures.values()
+        for figure in group
+        if figure.get("name")
+    }
+    for name in names:
+        figure = by_name.get(name)
+        if figure and figure.get("display") and figure.get("basis"):
+            return f"{figure['display']} ({figure['basis']})"
+    return "N/A"
+
+
+def _detailed_company_summaries(state: dict[str, Any]) -> str:
+    """Render one complete, data-backed summary row per portfolio holding."""
+    portfolio = state.get(st.PORTFOLIO) or []
+    provider_symbols = state.get(st.PROVIDER_SYMBOLS) or {}
+    result = state.get(st.DETAILED_FINANCIAL_RESULTS) or {}
+    companies = {
+        company["provider_symbol"]: company
+        for company in result.get("companies", [])
+        if company.get("provider_symbol")
+    }
+    rows = [
+        "## Detailed Company Summaries",
+        "",
+        "| Holding | Revenue growth | Margin / ROE | Free cash flow | Valuation |",
+        "|---|---|---|---|---|",
+    ]
+    for holding in portfolio:
+        symbol = holding["symbol"]
+        ticker = provider_symbols.get(f"{symbol}|{holding['exchange']}")
+        company = companies.get(ticker, {})
+        name = company.get("company_name")
+        holding_label = ticker or symbol
+        label = (
+            f"{holding_label} ({name})"
+            if name and name not in (symbol, holding_label)
+            else holding_label
+        )
+        margin_metrics = (
+            ("roe_ttm", "roe_fy")
+            if company.get("analysis_profile") == "financial"
+            else ("operating_margin_ttm", "operating_margin_fy")
+        )
+        valuation_metrics = (
+            ("price_to_tangible_book", "price_to_book")
+            if company.get("analysis_profile") == "financial"
+            else ("trailing_pe", "forward_pe", "ev_to_ebitda_ttm")
+        )
+        values = (
+            _metric_display(company, SUMMARY_METRICS[0][1]),
+            _metric_display(company, margin_metrics),
+            _metric_display(company, SUMMARY_METRICS[2][1])
+            if company.get("analysis_profile") != "financial"
+            else "N/A",
+            _metric_display(company, valuation_metrics),
+        )
+        rows.append(
+            "| "
+            + " | ".join(
+                value.replace("|", r"\|")
+                for value in (label, *values)
+            )
+            + " |"
+        )
+    return "\n".join(rows)
+
+
+def _replace_detailed_company_summaries(text: str, table: str) -> str:
+    """Replace any model-written version with the complete tool-backed table."""
+    lines = text.splitlines()
+    result: list[str] = []
+    skip_level: int | None = None
+    for line in lines:
+        heading = line.lstrip()
+        level = len(heading) - len(heading.lstrip("#"))
+        if skip_level is not None:
+            if level and level <= skip_level:
+                skip_level = None
+            else:
+                continue
+        if level and heading[level:].strip().casefold() == "detailed company summaries":
+            skip_level = level
+            continue
+        result.append(line)
+    remaining = "\n".join(result).rstrip()
+    return f"{remaining}\n\n{table}" if remaining else table
 
 
 class PortfolioChat:
@@ -119,4 +218,14 @@ class PortfolioChat:
         sources = st.research_section(text, state, researched_before)
         if sources:
             text = f"{text}\n\n{sources}" if text else sources
-        return TurnResult(text=text, calls=self._trace.calls[first_call:], unverified_links=unverified)
+        calls = self._trace.calls[first_call:]
+        if any(
+            call.agent == "financial_analyst"
+            and call.tool == "get_financial_analysis"
+            and call.args.get("detail") == "detailed"
+            for call in calls
+        ):
+            text = _replace_detailed_company_summaries(
+                text, _detailed_company_summaries(state)
+            )
+        return TurnResult(text=text, calls=calls, unverified_links=unverified)

@@ -125,6 +125,23 @@ class FinancialAnalysisToolTests(unittest.TestCase):
         self.assertLess(count(summary), count(detailed))
         self.assertNotIn("history", summary)
         self.assertIn("history", detailed)
+        names = {f["name"] for fs in summary["figures"].values() for f in fs}
+        self.assertTrue({
+            "operating_cash_flow_ttm",
+            "capital_expenditure_fy",
+            "capex_to_revenue_ttm",
+            "net_income_growth_latest_quarter_yoy",
+            "roe_fy",
+        } <= names)
+
+    def test_detailed_results_are_saved_for_the_final_summary_table(self) -> None:
+        ctx = context()
+
+        result = tool(make_financial_tools(make_data()[0]), "get_financial_analysis")(
+            [], "detailed", ctx
+        )
+
+        self.assertEqual(ctx.state[st.DETAILED_FINANCIAL_RESULTS], result)
 
     def test_failed_statements_are_reported_not_replaced(self) -> None:
         statements = FakeStatements()

@@ -21,6 +21,7 @@ PROVIDER_SYMBOLS = "provider_symbols"
 BASE_CURRENCY = "base_currency"
 SCENARIOS = "scenarios"
 FINANCIAL_FINDINGS = "financial_findings"
+DETAILED_FINANCIAL_RESULTS = "detailed_financial_results"
 NEWS_FINDINGS = "news_findings"
 RISK_FINDINGS = "risk_findings"
 # URLs that tools actually retrieved, per tool, so answers can be checked for

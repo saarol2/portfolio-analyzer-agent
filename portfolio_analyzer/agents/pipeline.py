@@ -60,8 +60,8 @@ def create_full_analysis(model, data: MarketDataService) -> SequentialAgent:
                 name="parallel_specialists",
                 sub_agents=[
                     create_financial_analyst(model, data, overview=True),
-                    create_news_analyst(model, data),
-                    create_risk_analyst(model, data),
+                    create_news_analyst(model, data, overview=True),
+                    create_risk_analyst(model, data, overview=True),
                 ],
             ),
             FindingsCollector(name="findings_collector"),

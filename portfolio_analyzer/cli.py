@@ -28,9 +28,10 @@ Anything else is sent to the Portfolio Manager, e.g.
   What if I halved my Amazon position?"""
 
 ANALYZE_PROMPT = (
-    "Run a comprehensive analysis of my whole portfolio: financial position of "
-    "the holdings, recent news, and portfolio risk. "
-    "Then present one concise combined report of about 300-450 words."
+    "Run a comprehensive analysis of my whole portfolio: company-by-company "
+    "financial assessment for every holding, key financial and business "
+    "developments across the portfolio, and interpreted portfolio risk. "
+    "Present a concise combined report of about 500-600 words without filler."
 )
 
 LOAD_ERRORS = (PortfolioCsvError, SymbolMapError, YahooSymbolResolutionError, OSError)

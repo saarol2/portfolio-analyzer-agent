@@ -39,7 +39,24 @@ Dates and limits (include in every answer):
 """
 
 
-def create_risk_analyst(model, data: MarketDataService) -> LlmAgent:
+OVERVIEW_INSTRUCTION = INSTRUCTION + """
+Overview mode: produce a concise, interpreted risk summary covering:
+1. Portfolio annualized volatility and maximum drawdown (and what they indicate,
+   such as diversification reducing portfolio volatility below individual holdings).
+2. Concentration and exposure: HHI, effective number of holdings vs actual
+   count, sector weights, and currency exposure relative to base currency.
+3. Largest holdings (top 2-3 by weight) and their individual volatility/drawdown,
+   plus any standout highest-risk holding.
+4. Most relevant correlations: highlight the strongest positive correlations
+   driving cluster risk and the lowest/negative correlations aiding
+   diversification, rather than listing all pairs.
+Keep all required dates, frequency, data_gaps, and the historical-only caveat.
+"""
+
+
+def create_risk_analyst(
+    model, data: MarketDataService, *, overview: bool = False
+) -> LlmAgent:
     return create_specialist(
         name="risk_analyst",
         model=model,
@@ -48,7 +65,7 @@ def create_risk_analyst(model, data: MarketDataService) -> LlmAgent:
             "and currency exposure, volatility, drawdown, correlations and "
             "hypothetical what-if scenarios."
         ),
-        instruction=INSTRUCTION,
+        instruction=OVERVIEW_INSTRUCTION if overview else INSTRUCTION,
         tools=make_risk_tools(data),
         output_key=RISK_FINDINGS,
     )

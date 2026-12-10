@@ -34,9 +34,11 @@ _LEGAL_WORDS = {
 # Figures shown in a regular (concise) analysis; "detailed" returns everything.
 SUMMARY_FIGURES = {
     "revenue_growth_fy", "revenue_growth_latest_quarter_yoy", "net_income_growth_fy",
+    "net_income_growth_latest_quarter_yoy",
     "operating_margin_ttm", "operating_margin_fy", "net_margin_ttm", "net_margin_fy",
-    "roe_ttm", "roic_fy", "rotce_approx_ttm", "net_interest_income_growth_fy",
-    "free_cash_flow_ttm", "free_cash_flow_fy", "capital_expenditure_ttm", "fcf_margin_ttm",
+    "roe_ttm", "roe_fy", "roic_fy", "rotce_approx_ttm", "net_interest_income_growth_fy",
+    "operating_cash_flow_ttm", "free_cash_flow_ttm", "free_cash_flow_fy",
+    "capital_expenditure_ttm", "capital_expenditure_fy", "fcf_margin_ttm", "capex_to_revenue_ttm",
     "net_debt", "net_debt_to_ebitda_ttm", "trailing_pe", "forward_pe", "ev_to_ebitda_ttm",
     "fcf_yield_ttm", "trailing_pe_excluding_non_operating_approx", "price_to_book", "price_to_tangible_book",
 }
@@ -277,7 +279,7 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
             analyses.append(analysis)
             results.append(_serialize_analysis(analysis, detail))
             retrieval.append(meta)
-        return {
+        result = {
             "status": "ok" if results else "error",
             "detail": detail,
             "source": "Yahoo Finance via yfinance",
@@ -287,6 +289,9 @@ def make_financial_tools(data: MarketDataService) -> list[Callable]:
             "data_retrieval": retrieval,
             "failed": failed,
         }
+        if detail == "detailed":
+            tool_context.state[st.DETAILED_FINANCIAL_RESULTS] = result
+        return result
 
     def compare_companies(
         subject: str, peers: list[dict[str, str]], tool_context: ToolContext

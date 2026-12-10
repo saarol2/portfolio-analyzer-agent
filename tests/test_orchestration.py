@@ -10,6 +10,10 @@ from google.adk.tools import AgentTool
 from portfolio_analyzer.agents import create_portfolio_manager
 from portfolio_analyzer.data.market_data import MarketDataUnavailable
 from portfolio_analyzer.app import PortfolioChat
+from portfolio_analyzer.app import (
+    _detailed_company_summaries,
+    _replace_detailed_company_summaries,
+)
 from portfolio_analyzer.tools import state as st
 
 from fakes import CSV, ScriptedLlm, make_data
@@ -131,6 +135,46 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         financial = next(a for a in parallel.sub_agents if a.name == "financial_analyst")
         self.assertEqual(tool_names(financial), {"get_financial_analysis"})
 
+    def test_overview_pipeline_uses_overview_instructions_without_altering_standalone_specialists(self) -> None:
+        from google.adk.agents.readonly_context import ReadonlyContext
+        from portfolio_analyzer.agents import create_portfolio_manager
+        from portfolio_analyzer.agents.manager import INSTRUCTION as MANAGER_INSTRUCTION
+        from portfolio_analyzer.cli import ANALYZE_PROMPT
+
+        data, *_ = make_data()
+        manager = create_portfolio_manager(ScriptedLlm(), data)
+        agent_tools = {t.agent.name: t.agent for t in manager.tools if isinstance(t, AgentTool)}
+        parallel = agent_tools["full_portfolio_analysis"].sub_agents[0]
+        overview = {a.name: a for a in parallel.sub_agents}
+
+        class FakeCtx(ReadonlyContext):
+            def __init__(self):
+                pass
+            @property
+            def state(self):
+                return {}
+
+        ctx = FakeCtx()
+        fin_overview = overview["financial_analyst"].instruction(ctx)
+        fin_full = agent_tools["financial_analyst"].instruction(ctx)
+        news_overview = overview["news_analyst"].instruction(ctx)
+        news_full = agent_tools["news_analyst"].instruction(ctx)
+        risk_overview = overview["risk_analyst"].instruction(ctx)
+        risk_full = agent_tools["risk_analyst"].instruction(ctx)
+
+        self.assertIn("1-2 concise, interpretive sentences", fin_overview)
+        self.assertIn("3-4 most significant", fin_overview)
+        self.assertNotIn("1-2 concise, interpretive sentences", fin_full)
+        self.assertIn("Overview mode:", news_overview)
+        self.assertIn("price-target", news_overview)
+        self.assertNotIn("Overview mode:", news_full)
+        self.assertIn("Overview mode:", risk_overview)
+        self.assertIn("Most relevant correlations", risk_overview)
+        self.assertNotIn("Overview mode:", risk_full)
+        self.assertIn("500-600 words", " ".join(MANAGER_INSTRUCTION.split()))
+        self.assertIn("500-600 words", ANALYZE_PROMPT)
+        self.assertIn("price targets", MANAGER_INSTRUCTION)
+
     async def test_general_concept_question_is_answered_without_delegation(self) -> None:
         chat = await self.chat()
         prices, fundamentals, news = chat.providers
@@ -167,6 +211,30 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         result = next(r for name, r in llm.tool_results if name == "compare_companies")
         self.assertEqual(result["peer_assessments"][0]["assessed_relationship"], "direct_competitor_candidate")
         self.assertEqual(result["data_retrieval"][0]["retrieval"], "fresh")
+
+    async def test_detailed_analysis_appends_the_tool_backed_summary_table(self) -> None:
+        class DetailedAnalysisLlm(ScriptedLlm):
+            @staticmethod
+            def _plan(role: str, text: str, system_text: str = ""):
+                if role == "Portfolio Manager" and "in-depth" in text:
+                    return [("financial_analyst", {"request": text})]
+                if role == "Financial Analyst":
+                    return [(
+                        "get_financial_analysis",
+                        {"symbols": [], "detail": "detailed"},
+                    )]
+                return ScriptedLlm._plan(role, text, system_text)
+
+        chat = await self.chat(llm=DetailedAnalysisLlm())
+        result = await chat.ask("Give me an in-depth analysis of my holdings.")
+
+        self.assertIn(
+            ("financial_analyst", "get_financial_analysis"), self.pairs(result)
+        )
+        table = result.text.split("## Detailed Company Summaries", 1)[1]
+        for ticker in ("AAA", "BBB.ST", "CCC.HE"):
+            self.assertIn(f"| {ticker} (", table)
+        self.assertEqual(table.count("| AAA ("), 1)
 
     async def test_missing_price_history_fails_only_the_risk_analysis(self) -> None:
         chat = await self.chat()
@@ -263,6 +331,77 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         data, *_ = make_data()
         with self.assertRaises(RuntimeError):
             await PortfolioChat(model=ScriptedLlm(), data=data).ask("hi")
+
+
+class DetailedSummaryTableTests(unittest.TestCase):
+    def test_table_replaces_incomplete_model_table_and_lists_every_holding_once(self) -> None:
+        symbols = (
+            ("AMZN", "NASDAQ"),
+            ("GOOGL", "NASDAQ"),
+            ("JPM", "NYSE"),
+            ("ESSITY-B", "STO"),
+            ("NOVO-B", "CPH"),
+            ("ATCO-B", "STO"),
+            ("MEKKO", "HEL"),
+        )
+        state = {
+            st.PORTFOLIO: [
+                {"symbol": symbol, "exchange": exchange}
+                for symbol, exchange in symbols
+            ],
+            st.PROVIDER_SYMBOLS: {
+                f"{symbol}|{exchange}": (
+                    f"{symbol}.ST" if exchange == "STO"
+                    else f"{symbol}.CO" if exchange == "CPH"
+                    else f"{symbol}.HE" if exchange == "HEL"
+                    else symbol
+                )
+                for symbol, exchange in symbols
+            },
+            st.DETAILED_FINANCIAL_RESULTS: {
+                "companies": [
+                    {
+                        "provider_symbol": "AMZN",
+                        "company_name": "Amazon.com, Inc.",
+                        "analysis_profile": "standard",
+                        "figures": {
+                            "growth": [
+                                {
+                                    "name": "revenue_growth_fy",
+                                    "display": "12.0%",
+                                    "basis": "fiscal year 2025",
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        }
+        old_table = (
+            "## Detailed Company Summaries\n\n"
+            "| Holding |\n|---|\n| AMZN |\n| JPM |"
+        )
+
+        result = _replace_detailed_company_summaries(
+            old_table, _detailed_company_summaries(state)
+        )
+        rows = [
+            line for line in result.splitlines()
+            if line.startswith("| ") and not line.startswith("| Holding")
+            and not line.startswith("|---")
+        ]
+        row_symbols = [line.split("|")[1].strip().split(" ")[0] for line in rows]
+
+        self.assertEqual(
+            row_symbols,
+            [
+                state[st.PROVIDER_SYMBOLS][f"{symbol}|{exchange}"]
+                for symbol, exchange in symbols
+            ],
+        )
+        self.assertEqual(len(row_symbols), len(set(row_symbols)))
+        self.assertIn("12.0% (fiscal year 2025)", result)
+        self.assertIn("| GOOGL | N/A | N/A | N/A | N/A |", result)
 
 
 if __name__ == "__main__":
