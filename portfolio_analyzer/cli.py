@@ -20,6 +20,7 @@ Commands:
   /analyze        comprehensive analysis (financial, news and risk specialists)
   /new [csv]      start a new conversation, optionally with another portfolio
   /trace          toggle display of which agents and tools were used
+  /timing         toggle per-phase, model, tool and Yahoo Finance timing output
   /help           show this help
   /exit           quit
 Anything else is sent to the Portfolio Manager, e.g.
@@ -59,11 +60,15 @@ async def run_session(
     base_currency: str,
     symbol_map: str | None,
     show_trace: bool,
+    show_timing: bool | None = None,
     console: Console | None = None,
     read: Callable[[str], str] | None = None,
 ) -> int:
     console = console or Console()
     read = read or (lambda prompt: console.input(f"[bold cyan]{prompt}[/]"))
+    if show_timing is not None:
+        chat.timing_enabled = show_timing
+    timing_on = bool(getattr(chat, "timing_enabled", False))
 
     def write(text: str, *, style: str | None = None) -> None:
         console.print(text, style=style, markup=False, highlight=False, soft_wrap=True)
@@ -92,6 +97,11 @@ async def run_session(
             show_trace = not show_trace
             write(f"Trace {'on' if show_trace else 'off'}.")
             continue
+        if command == "/timing":
+            timing_on = not timing_on
+            chat.timing_enabled = timing_on
+            write(f"Timing {'on' if timing_on else 'off'}.")
+            continue
         if command == "/new":
             path = argument.strip() or csv_path
             try:
@@ -119,6 +129,8 @@ async def run_session(
             )
         if show_trace:
             write(format_trace(result), style="dim")
+        if timing_on and result.timing is not None:
+            write(result.timing.format_report(), style="dim")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -134,8 +146,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--symbol-map", help="JSON file overriding Yahoo tickers, keyed by SYMBOL|EXCHANGE.")
     parser.add_argument("--base-currency", default="EUR", help="Reporting currency (default: EUR).")
     parser.add_argument("--trace", action="store_true", help="Show agent and tool calls for each answer.")
+    parser.add_argument("--timing", action="store_true", help="Show timing breakdown for each answer.")
     args = parser.parse_args(argv)
-    chat = PortfolioChat()
+    chat = PortfolioChat(enable_timing=True if args.timing else None)
     return asyncio.run(
         run_session(
             chat,
@@ -143,6 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_currency=args.base_currency,
             symbol_map=args.symbol_map,
             show_trace=args.trace,
+            show_timing=True if args.timing else None,
         )
     )
 

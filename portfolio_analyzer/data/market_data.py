@@ -9,6 +9,8 @@ from typing import Callable, Mapping, Protocol
 
 import pandas as pd
 
+from ..timing import TimingCollector
+
 
 @dataclass(frozen=True)
 class PriceBar:
@@ -105,6 +107,7 @@ class YahooFinanceProvider:
         attempts: int = 3,
         retry_delay_seconds: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
+        timing: TimingCollector | None = None,
     ) -> None:
         if ticker_factory is None:
             import yfinance
@@ -116,6 +119,10 @@ class YahooFinanceProvider:
         self._attempts = attempts
         self._retry_delay = retry_delay_seconds
         self._sleep = sleep
+        self._timing = timing
+
+    def set_timing(self, timing: TimingCollector | None) -> None:
+        self._timing = timing
 
     def get_price_history(
         self,
@@ -269,6 +276,8 @@ class YahooFinanceProvider:
         is substituted: if every attempt fails, the error says how many were made
         and whether the provider answered with no data or with an error.
         """
+        started = time.perf_counter()
+        kind = "fx_history" if symbol.endswith("=X") else "price_history"
         last_error: Exception | None = None
         for attempt in range(1, self._attempts + 1):
             if attempt > 1:
@@ -285,8 +294,19 @@ class YahooFinanceProvider:
                 last_error = error
                 continue
             if not frame.empty:
+                if self._timing:
+                    self._timing.record_data_request(
+                        kind=kind, identifier=symbol, from_cache=False,
+                        attempts=attempt, start_perf=started,
+                    )
                 return frame
             last_error = None
+        if self._timing:
+            self._timing.record_data_request(
+                kind=kind, identifier=symbol, from_cache=False,
+                attempts=self._attempts, start_perf=started,
+                error=type(last_error).__name__ if last_error else "MarketDataUnavailable",
+            )
         if last_error is not None:
             raise MarketDataError(
                 f"Yahoo Finance request for {symbol!r} failed after {self._attempts} attempt(s) "

@@ -1,5 +1,6 @@
 """Price and FX data shared by one analysis, with request-scoped de-duplication."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -109,38 +110,7 @@ def build_analysis_snapshot(
     failed_price_cache: dict[str, MarketDataError] = {}
     price_histories: dict[HoldingKey, PriceHistory] = {}
 
-    for key, provider_symbol in normalized_symbols.items():
-        if provider_symbol not in price_cache and provider_symbol not in failed_price_cache:
-            try:
-                history = price_provider.get_price_history(
-                    provider_symbol,
-                    period=period,
-                    interval=interval,
-                )
-                if not history.bars:
-                    raise MarketDataUnavailable(
-                        f"Price history for {provider_symbol!r} is empty."
-                    )
-            except MarketDataError as error:
-                failed_price_cache[provider_symbol] = error
-            else:
-                price_cache[provider_symbol] = history
-                warnings.extend(
-                    f"{provider_symbol}: {warning}" for warning in history.warnings
-                )
-
-        if provider_symbol in price_cache:
-            price_histories[key] = price_cache[provider_symbol]
-        else:
-            error = failed_price_cache[provider_symbol]
-            issues.append(
-                RetrievalIssue(
-                    data_kind="price_history",
-                    identifier=f"{key[0]}/{key[1]} ({provider_symbol})",
-                    message=str(error),
-                )
-            )
-
+    unique_symbols = list(dict.fromkeys(normalized_symbols.values()))
     currencies = sorted(
         {
             holding.currency.upper()
@@ -148,8 +118,23 @@ def build_analysis_snapshot(
             if holding.currency.upper() != normalized_base
         }
     )
-    fx_histories: dict[str, FXRateHistory] = {}
-    for currency in currencies:
+
+    def fetch_price(provider_symbol: str) -> tuple[str, PriceHistory | None, MarketDataError | None]:
+        try:
+            history = price_provider.get_price_history(
+                provider_symbol,
+                period=period,
+                interval=interval,
+            )
+            if not history.bars:
+                raise MarketDataUnavailable(
+                    f"Price history for {provider_symbol!r} is empty."
+                )
+        except MarketDataError as error:
+            return provider_symbol, None, error
+        return provider_symbol, history, None
+
+    def fetch_fx(currency: str) -> tuple[str, FXRateHistory | None, MarketDataError | None]:
         try:
             history = fx_provider.get_fx_rate_history(
                 currency,
@@ -162,18 +147,57 @@ def build_analysis_snapshot(
                     f"FX history for {currency}/{normalized_base} is empty."
                 )
         except MarketDataError as error:
+            return currency, None, error
+        return currency, history, None
+
+    total_jobs = len(unique_symbols) + len(currencies)
+    if total_jobs <= 1:
+        price_results = [fetch_price(s) for s in unique_symbols]
+        fx_results = [fetch_fx(c) for c in currencies]
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, total_jobs)) as pool:
+            price_futures = [pool.submit(fetch_price, s) for s in unique_symbols]
+            fx_futures = [pool.submit(fetch_fx, c) for c in currencies]
+            price_results = [f.result() for f in price_futures]
+            fx_results = [f.result() for f in fx_futures]
+
+    for provider_symbol, history, error in price_results:
+        if history is not None:
+            price_cache[provider_symbol] = history
+            warnings.extend(
+                f"{provider_symbol}: {warning}" for warning in history.warnings
+            )
+        elif error is not None:
+            failed_price_cache[provider_symbol] = error
+
+    for key, provider_symbol in normalized_symbols.items():
+        if provider_symbol in price_cache:
+            price_histories[key] = price_cache[provider_symbol]
+        else:
+            error = failed_price_cache[provider_symbol]
+            issues.append(
+                RetrievalIssue(
+                    data_kind="price_history",
+                    identifier=f"{key[0]}/{key[1]} ({provider_symbol})",
+                    message=str(error),
+                )
+            )
+
+    fx_histories: dict[str, FXRateHistory] = {}
+    for currency, history, error in fx_results:
+        if history is not None:
+            fx_histories[currency] = history
+            warnings.extend(
+                f"{currency}/{normalized_base}: {warning}"
+                for warning in history.warnings
+            )
+        elif error is not None:
             issues.append(
                 RetrievalIssue(
                     data_kind="fx_history",
                     identifier=f"{currency}/{normalized_base}",
                     message=str(error),
                 )
-            )
-        else:
-            fx_histories[currency] = history
-            warnings.extend(
-                f"{currency}/{normalized_base}: {warning}"
-                for warning in history.warnings
             )
 
     current_rates = current_fx_rates_to_base(

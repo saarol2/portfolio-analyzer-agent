@@ -29,6 +29,7 @@ RISK_FINDINGS = "risk_findings"
 # each other's list.
 NEWS_SOURCES = "sources_news"
 RESEARCH_SOURCES = "sources_research"
+RESEARCH_PASSAGES = "passages_research"  # url -> verbatim passages retrieved from it, to check quoted figures
 SUMMARY_LOG = "summary_log"  # companies each financial analysis covered, for the summary table
 RESEARCH_LOG = "research_log"  # one entry per research call: topic, label ceilings, supporting sources
 
@@ -159,6 +160,29 @@ def record_sources(state: Any, key: str, urls: list[str]) -> None:
     state[key] = sorted({*(state.get(key) or []), *urls})
 
 
+def record_passages(state: Any, sources: list[dict[str, Any]]) -> None:
+    """Remember the passages retrieved from each URL so figures later passed to a calculation
+    can be checked against what a source really said (assign a new dict so ADK records it)."""
+    stored = {url: list(texts) for url, texts in (state.get(RESEARCH_PASSAGES) or {}).items()}
+    for source in sources:
+        texts = stored.setdefault(source["url"], [])
+        texts.extend(p["text"] for p in source["passages"] if p["text"] not in texts)
+    state[RESEARCH_PASSAGES] = stored
+
+
+def figure_in_passages(state: Mapping[str, Any], url: str, value: float) -> bool | None:
+    """Does ``value`` (e.g. 15.7) appear as a number in the passages retrieved from ``url``?
+    None when nothing was retrieved from that URL, so the check cannot be made."""
+    key = _normalize_url(url)
+    texts = [t for u, ts in (state.get(RESEARCH_PASSAGES) or {}).items() if _normalize_url(u) == key for t in ts]
+    if not texts:
+        return None
+    number = f"{value:g}"
+    tail = r"0*" if "." in number else r"(?:\.0+)?"
+    pattern = re.compile(rf"(?<![\d.]){re.escape(number)}{tail}(?!\d)")
+    return any(pattern.search(t) for t in texts)
+
+
 def record_summary(state: Any, scope: str, companies: list[dict[str, Any]]) -> None:
     """Remember which companies an analysis covered (assign a new list so ADK records the change)."""
     state[SUMMARY_LOG] = [*(state.get(SUMMARY_LOG) or []), {"scope": scope, "companies": companies}]
@@ -187,21 +211,30 @@ def research_section(text: str, state: Mapping[str, Any], since: int) -> str:
     lines = []
     for entry in best.values():
         head = f"- *{entry['company']}: {entry['topic']}* ({entry['period']})"
+        if entry.get("budget_exhausted"):
+            head += " [research budget reached: uninvestigated claims remain UNVERIFIED HYPOTHESIS, not disproven]"
+        elif entry.get("timed_out"):
+            head += " [partial: research time budget reached; uninvestigated claims remain UNVERIFIED HYPOTHESIS, not disproven]"
+        if entry["supporting"] and entry.get("official_source_retrieved") is False:
+            head += " [no official filing, report or release was inspected: news/analysis only, so no cause can be treated as established]"
         if not entry["supporting"]:
-            lines.append(f"{head}: no relevant source was found, so the cause is UNCONFIRMED.")
-            continue
-        groups: dict[str, list[str]] = {}
-        for cause, label in entry["causes"].items():
-            groups.setdefault(label, []).append(cause)
-        parts = [f"at most {label.upper()}: {', '.join(groups[label])}" for label in ("confirmed", "plausible") if label in groups]
-        if "unconfirmed" in groups:
-            parts.append(f"no support in the retrieved sources (UNCONFIRMED): {', '.join(groups['unconfirmed'])}")
-        lines.append(f"{head}: " + "; ".join(parts) + ".")
-        for src in entry["supporting"]:
-            if _normalize_url(src["url"]) in mentioned:
-                lines.append(f"  - {src['citation']}")
-            else:
-                lines.append(f"  - {src['citation']}: \"{src['excerpt']}\"")
+            lines.append(f"{head}: no relevant source was found, so the cause is an UNVERIFIED HYPOTHESIS.")
+        else:
+            groups: dict[str, list[str]] = {}
+            for cause, label in entry["causes"].items():
+                groups.setdefault(label, []).append(cause)
+            parts = [f"at most {EVIDENCE_NAMES[label]}: {', '.join(groups[label])}" for label in ("confirmed", "plausible") if label in groups]
+            if "unconfirmed" in groups:
+                parts.append(f"no support in the inspected sources (UNVERIFIED HYPOTHESIS): {', '.join(groups['unconfirmed'])}")
+            lines.append(f"{head}: " + "; ".join(parts) + ".")
+            for src in entry["supporting"]:
+                where = f" (p. {src['page']})" if src.get("page") else ""
+                if _normalize_url(src["url"]) in mentioned:
+                    lines.append(f"  - {src['citation']}")
+                else:
+                    lines.append(f"  - {src['citation']}: \"{src['excerpt']}\"{where}")
+        for problem in entry.get("problems") or []:
+            lines.append(f"  - NOT inspected / only partly inspected: {problem['url']} ({problem['reason']})")
     if not lines:
         return ""
     return (
@@ -209,6 +242,9 @@ def research_section(text: str, state: Mapping[str, Any], since: int) -> str:
         "evidence allows, and a mention of a cause is not proof that it explains the change):\n"
         + "\n".join(lines)
     )
+
+
+EVIDENCE_NAMES = {"confirmed": "CONFIRMED", "plausible": "INTERPRETATION", "unconfirmed": "UNVERIFIED HYPOTHESIS"}
 
 
 def _normalize_url(url: str) -> str:

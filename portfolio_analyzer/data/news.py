@@ -76,7 +76,7 @@ class YahooFinanceNewsProvider:
 
         try:
             raw_articles = self._ticker_factory(symbol).news
-        except self._yahoo_exception as error:
+        except (self._yahoo_exception, TimeoutError, OSError) as error:
             raise NewsUnavailable(
                 f"Yahoo Finance could not retrieve news for {symbol!r}: {error}"
             ) from error
@@ -85,13 +85,20 @@ class YahooFinanceNewsProvider:
             raise NewsDataError(
                 f"Yahoo Finance returned an invalid news payload for {symbol!r}."
             )
+        fetched_at = _as_utc(self._clock())
         if not raw_articles:
-            raise NewsUnavailable(
-                f"No news articles were returned for {symbol!r} within the "
-                f"last {self._max_age_days} days."
+            return CompanyNews(
+                provider_symbol=symbol,
+                articles=(),
+                source="Yahoo Finance via yfinance",
+                fetched_at=fetched_at,
+                freshness_window_days=self._max_age_days,
+                warnings=(
+                    f"No news articles were returned for {symbol!r} within the "
+                    f"last {self._max_age_days} days.",
+                ),
             )
 
-        fetched_at = _as_utc(self._clock())
         cutoff = fetched_at - timedelta(days=self._max_age_days)
         warnings: list[str] = []
         articles: list[NewsArticle] = []
@@ -152,12 +159,11 @@ class YahooFinanceNewsProvider:
                 )
             if future_count:
                 details.append(f"{future_count} article(s) had future dates")
-            if warnings:
-                details.append("Details: " + " ".join(warnings))
             detail = "; ".join(details) or "No usable articles were returned"
-            raise NewsUnavailable(
+            warnings.insert(
+                0,
                 f"No news articles for {symbol!r} were published within the "
-                f"last {self._max_age_days} days. {detail}."
+                f"last {self._max_age_days} days. {detail}.",
             )
 
         return CompanyNews(

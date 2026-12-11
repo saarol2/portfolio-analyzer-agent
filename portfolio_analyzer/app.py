@@ -6,8 +6,10 @@ the terminal; the CLI (or a test) only calls ``start`` and ``ask``.
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 from typing import Any
 
+from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -17,6 +19,7 @@ from .agents import create_portfolio_manager
 from .data.service import MarketDataService
 from .data.portfolio import load_portfolio_csv
 from .data.symbols import load_symbol_map, resolve_yahoo_symbols
+from .timing import TimingCollector, TurnTiming, timing_enabled_from_env
 from .tools import state as st
 
 APP_NAME = "portfolio_analyzer"
@@ -41,14 +44,84 @@ class ToolCall:
 
 
 class TraceRecorder(BasePlugin):
-    """Records every tool call, including those inside nested specialists."""
+    """Records every tool call, and optionally per-model/tool timings."""
 
-    def __init__(self) -> None:
+    def __init__(self, timing: TimingCollector | None = None) -> None:
         super().__init__(name="trace_recorder")
         self.calls: list[ToolCall] = []
+        self._lock = threading.Lock()
+        self._timing = timing
+
+    @staticmethod
+    def _model_key(callback_context: Any) -> str:
+        agent = getattr(callback_context, "agent_name", "agent")
+        inv = getattr(callback_context, "invocation_id", "")
+        return f"{inv}:{agent}"
+
+    @staticmethod
+    def _tool_key(tool: Any, tool_context: Any) -> str:
+        agent = getattr(tool_context, "agent_name", "agent")
+        call_id = getattr(tool_context, "function_call_id", None) or id(tool_context)
+        return f"{agent}:{tool.name}:{call_id}"
+
+    async def before_model_callback(self, *, callback_context, llm_request):
+        if self._timing and self._timing.enabled:
+            self._timing.start_model(self._model_key(callback_context))
+        return None
+
+    async def after_model_callback(self, *, callback_context, llm_response):
+        if self._timing and self._timing.enabled:
+            content = getattr(llm_response, "content", None)
+            parts = getattr(content, "parts", None) or []
+            out_chars = sum(len(p.text or "") for p in parts if not getattr(p, "thought", False))
+            thought_chars = sum(len(p.text or "") for p in parts if getattr(p, "thought", False))
+            tool_calls = tuple(
+                p.function_call.name
+                for p in parts
+                if getattr(p, "function_call", None) and p.function_call.name
+            )
+            self._timing.finish_model(
+                self._model_key(callback_context),
+                getattr(callback_context, "agent_name", "agent"),
+                output_chars=out_chars,
+                thought_chars=thought_chars,
+                tool_calls=tool_calls,
+            )
+        return None
+
+    async def on_model_error_callback(self, *, callback_context, llm_request, error):
+        if self._timing and self._timing.enabled:
+            self._timing.finish_model(
+                self._model_key(callback_context),
+                getattr(callback_context, "agent_name", "agent"),
+                error=type(error).__name__,
+            )
+        return None
 
     async def before_tool_callback(self, *, tool, tool_args, tool_context):
-        self.calls.append(ToolCall(tool_context.agent_name, tool.name, dict(tool_args)))
+        with self._lock:
+            self.calls.append(ToolCall(tool_context.agent_name, tool.name, dict(tool_args)))
+        if self._timing and self._timing.enabled:
+            self._timing.start_tool(self._tool_key(tool, tool_context))
+        return None
+
+    async def after_tool_callback(self, *, tool, tool_args, tool_context, result):
+        if self._timing and self._timing.enabled:
+            self._timing.finish_tool(
+                self._tool_key(tool, tool_context),
+                tool_context.agent_name,
+                tool.name,
+            )
+        return None
+
+    async def on_tool_error_callback(self, *, tool, tool_args, tool_context, error):
+        if self._timing and self._timing.enabled:
+            self._timing.finish_tool(
+                self._tool_key(tool, tool_context),
+                tool_context.agent_name,
+                tool.name,
+                error=type(error).__name__,
+            )
         return None
 
 
@@ -57,6 +130,7 @@ class TurnResult:
     text: str
     calls: list[ToolCall] = field(default_factory=list)
     unverified_links: list[str] = field(default_factory=list)  # links no tool retrieved
+    timing: TurnTiming | None = None
 
     @property
     def agents_consulted(self) -> list[str]:
@@ -99,6 +173,15 @@ def _summary_companies(state: dict[str, Any], since: int = 0) -> list[dict[str, 
     return list(companies.values())
 
 
+def _fcf_summary_cell(company: dict[str, Any]) -> str | None:
+    """Show TTM FCF, plus FY FCF alongside it when both exist and differ noticeably so FY vs TTM never look contradictory."""
+    ttm = _metric_display(company, ("free_cash_flow_ttm",))
+    fy = _metric_display(company, ("free_cash_flow_fy",))
+    if ttm and fy and ttm.split(" (", 1)[0] != fy.split(" (", 1)[0]:
+        return f"{ttm}; {fy}"
+    return ttm or fy
+
+
 def _detailed_company_summaries(state: dict[str, Any], since: int = 0) -> str:
     """One data-backed row per company the analysis covered (never unrelated holdings)."""
     holdings = set((state.get(st.PROVIDER_SYMBOLS) or {}).values())
@@ -112,7 +195,8 @@ def _detailed_company_summaries(state: dict[str, Any], since: int = 0) -> str:
         "## Detailed Company Summaries",
         "",
         "Companies shown are those analysed above. Amounts use each company's reporting currency (ISO code) and every "
-        f"figure names its period; \"{NOT_AVAILABLE}\" means the data source did not provide the value (it is not zero).",
+        "figure names its period (TTM = trailing four quarters and FY = latest fiscal year cover different 12-month windows); "
+        f"\"{NOT_AVAILABLE}\" means the data source did not provide the value (it is not zero).",
         "",
         "| " + " | ".join(header) + " |",
         "|" + "---|" * len(header),
@@ -130,7 +214,7 @@ def _detailed_company_summaries(state: dict[str, Any], since: int = 0) -> str:
             _metric_display(company, ("roe_ttm", "roe_fy") if financial else SUMMARY_METRICS[1][1]),
         ]
         if not all_financial:
-            cells.append("not applicable (bank)" if financial else _metric_display(company, SUMMARY_METRICS[2][1]))
+            cells.append("not applicable (bank)" if financial else _fcf_summary_cell(company))
         cells.append(_metric_display(company, ("price_to_tangible_book", "price_to_book") if financial else SUMMARY_METRICS[3][1]))
         if all(cell is None for cell in cells):
             skipped.append(label)
@@ -164,13 +248,24 @@ def _replace_detailed_company_summaries(text: str, table: str) -> str:
 
 
 class PortfolioChat:
-    def __init__(self, *, model: Any = None, data: MarketDataService | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        model: Any = None,
+        data: MarketDataService | None = None,
+        enable_timing: bool | None = None,
+        tool_workers: int = 4,
+    ) -> None:
         if model is None:
             from .llm import create_lehmus_model
 
             model = create_lehmus_model()
+        enabled = timing_enabled_from_env() if enable_timing is None else enable_timing
+        self._timing = TimingCollector(enabled=enabled)
+        self._tool_workers = max(1, tool_workers)
         self.data = data or MarketDataService()
-        self._trace = TraceRecorder()
+        self.data.set_timing(self._timing)
+        self._trace = TraceRecorder(timing=self._timing)
         self._sessions = InMemorySessionService()
         self._runner = Runner(
             agent=create_portfolio_manager(model, self.data),
@@ -179,6 +274,14 @@ class PortfolioChat:
             plugins=[self._trace],
         )
         self._session_id: str | None = None
+
+    @property
+    def timing_enabled(self) -> bool:
+        return self._timing.enabled
+
+    @timing_enabled.setter
+    def timing_enabled(self, value: bool) -> None:
+        self._timing.enabled = bool(value)
 
     async def start(
         self,
@@ -214,22 +317,31 @@ class PortfolioChat:
         before = await self.state()
         researched_before = len(before.get(st.RESEARCH_LOG) or [])
         summaries_before = len(before.get(st.SUMMARY_LOG) or [])
+        self._timing.begin_turn()
+        self.data.begin_research_turn()
+        run_config = RunConfig(
+            tool_thread_pool_config=ToolThreadPoolConfig(max_workers=self._tool_workers)
+        )
         text = ""
-        async for event in self._runner.run_async(
-            user_id=USER_ID,
-            session_id=self._session_id,
-            new_message=types.Content(role="user", parts=[types.Part(text=message)]),
-        ):
-            if event.is_final_response() and event.content and event.author == "portfolio_manager":
-                text = "".join(p.text or "" for p in event.content.parts or [] if not p.thought)
-        state = await self.state()
-        unverified = st.unverified_links(text, state) if text else []
-        sources = st.research_section(text, state, researched_before)
-        if sources:
-            text = f"{text}\n\n{sources}" if text else sources
-        calls = self._trace.calls[first_call:]
-        if len(state.get(st.SUMMARY_LOG) or []) > summaries_before:
-            text = _replace_detailed_company_summaries(
-                text, _detailed_company_summaries(state, summaries_before)
-            )
-        return TurnResult(text=text, calls=calls, unverified_links=unverified)
+        try:
+            async for event in self._runner.run_async(
+                user_id=USER_ID,
+                session_id=self._session_id,
+                new_message=types.Content(role="user", parts=[types.Part(text=message)]),
+                run_config=run_config,
+            ):
+                if event.is_final_response() and event.content and event.author == "portfolio_manager":
+                    text = "".join(p.text or "" for p in event.content.parts or [] if not p.thought)
+            state = await self.state()
+            unverified = st.unverified_links(text, state) if text else []
+            sources = st.research_section(text, state, researched_before)
+            if sources:
+                text = f"{text}\n\n{sources}" if text else sources
+            calls = self._trace.calls[first_call:]
+            if len(state.get(st.SUMMARY_LOG) or []) > summaries_before:
+                text = _replace_detailed_company_summaries(
+                    text, _detailed_company_summaries(state, summaries_before)
+                )
+        finally:
+            turn_timing = self._timing.end_turn()
+        return TurnResult(text=text, calls=calls, unverified_links=unverified, timing=turn_timing)

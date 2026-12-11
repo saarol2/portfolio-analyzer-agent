@@ -656,7 +656,7 @@ def _developments(
             f"Net income fell {abs(worst.value) * 100:.0f}% ({worst.basis}).",
             "net income decline",
             ("restructuring costs", "impairment", "currency effects", "input cost inflation", "divestments", "higher tax", "lower volumes or prices",
-             "financial items", "non-operating items"),
+             "financial items", "non-controlling interests", "discontinued operations"),
             research_period=(f"full year {analysis.fiscal_year_end.year}" if worst.name.endswith("_fy") and analysis.fiscal_year_end else "")))
     pe = analysis.figure("trailing_pe")
     if pe and pe.value is not None and not financial and (0 < pe.value <= PE_LOW or pe.value >= PE_HIGH):
@@ -684,8 +684,22 @@ def _developments(
 BRIDGE_NOTE = (
     "This bridge is arithmetic on Yahoo statement lines. It shows WHERE a change in net income arises (operating "
     "income, items below operating income, tax, minority/discontinued items) but not WHY; causes need company "
-    "disclosures. Do not call a decline operational or non-operational beyond what these figures show."
+    "disclosures. Do not call a decline operational or non-operational beyond what these figures show. Items below tax "
+    "(non-controlling interests, discontinued operations, other) are not one-off by nature: their composition must be "
+    "established from the company's own report before they are described. Consolidated net income and profit "
+    "attributable to shareholders are different measures; say which one a figure is."
 )
+
+
+BRIDGE_ITEM_MEANING = {
+    "non_controlling_interests": "profit belonging to minority shareholders of subsidiaries; deducted to get profit attributable to the parent's shareholders. Not a one-off item by nature.",
+    "discontinued_operations": "after-tax result of businesses sold or classified as discontinued; may be a gain or a loss.",
+    "other_not_identified": "remainder after the identified lines: not classified, so neither one-off nor recurring is established.",
+    "discontinued_and_other_unseparated": "discontinued operations plus other items; consolidated vs attributable profit is available but this remainder is not itemised.",
+    "minority_and_other_unseparated": "non-controlling interests plus other items, not separated by the data.",
+    "minority_discontinued_and_other": "UNIDENTIFIED mix of non-controlling interests, discontinued operations and other items; the data do not split it and it must not be called one-off or non-operating without the company's report.",
+}
+BRIDGE_RESIDUAL_ITEMS = frozenset(BRIDGE_ITEM_MEANING)
 
 
 def _profit_bridge(
@@ -702,7 +716,17 @@ def _profit_bridge(
         ("selling_general_administration", ("Selling General And Administration",)),
         ("research_and_development", ("Research And Development",)),
         ("depreciation_and_amortization", ("Depreciation And Amortization",)),
+        # below pretax income: what separates consolidated profit from profit attributable to shareholders
+        ("net_income_including_noncontrolling_interests", ("Net Income Including Noncontrolling Interests",)),
+        ("discontinued_operations_income", ("Net Income Discontinuous Operations",)),
+        ("preferred_stock_dividends", ("Preferred Stock Dividends",)),
+        # memo lines (reported separately by Yahoo for some companies); never used in the arithmetic
+        ("special_income_charges", ("Special Income Charges",)),
+        ("restructuring_and_merger_costs", ("Restructuring And Mergern Acquisition",)),
+        ("impairment_of_capital_assets", ("Impairment Of Capital Assets",)),
+        ("write_off", ("Write Off",)),
     )
+    net_income_line = next((a for a in NET_INCOME if any(a in rows for rows in (quarterly, annual))), None)
 
     def ttm_pair(aliases):
         series = _pick(quarterly, aliases)
@@ -742,13 +766,50 @@ def _profit_bridge(
         ]
         findings[0] += f" from {before_name} {before_end} to {now_name} {now_end}."
         limitations: list[str] = []
+        consolidated: dict[str, object] | None = None
         if {"pretax_income", "tax_provision"} <= cur.keys() & old.keys():
             below_now, below_before = cur["pretax_income"] - cur["operating_income"], old["pretax_income"] - old["operating_income"]
-            other_now = cur["pretax_income"] - cur["tax_provision"] - cur["net_income"]
-            other_before = old["pretax_income"] - old["tax_provision"] - old["net_income"]
             parts["items_below_operating_income"] = below_now - below_before
             parts["tax"] = -(cur["tax_provision"] - old["tax_provision"])
-            parts["minority_discontinued_and_other"] = -(other_now - other_before)
+            residual = ni_change - sum(parts.values())  # everything between pretax-less-tax and reported net income
+            incl = "net_income_including_noncontrolling_interests"
+            disc = "discontinued_operations_income"
+            has_incl, has_disc = incl in cur and incl in old, disc in cur and disc in old
+            if has_incl:
+                nci_now, nci_before = cur[incl] - cur["net_income"], old[incl] - old["net_income"]
+                parts["non_controlling_interests"] = -(nci_now - nci_before)
+                consolidated = {
+                    "consolidated_net_income_including_non_controlling_interests": {
+                        "current": format_amount(cur[incl], currency), "prior": format_amount(old[incl], currency),
+                        "change": format_amount(cur[incl] - old[incl], currency)},
+                    "attributable_to_shareholders": {
+                        "line": net_income_line, "current": format_amount(cur["net_income"], currency),
+                        "prior": format_amount(old["net_income"], currency), "change": format_amount(ni_change, currency)},
+                    "non_controlling_interests_and_similar": {
+                        "current": format_amount(nci_now, currency), "prior": format_amount(nci_before, currency),
+                        "change": format_amount(nci_now - nci_before, currency)},
+                }
+                findings.append(
+                    f"Consolidated net income (including non-controlling interests) changed by "
+                    f"{format_amount(cur[incl] - old[incl], currency)}; profit attributable to shareholders changed by "
+                    f"{format_amount(ni_change, currency)} ({net_income_line}).")
+                residual -= parts["non_controlling_interests"]
+            if has_disc:
+                parts["discontinued_operations"] = cur[disc] - old[disc]
+                residual -= parts["discontinued_operations"]
+            if has_incl and has_disc:
+                parts["other_not_identified"] = residual
+            elif has_incl:
+                parts["discontinued_and_other_unseparated"] = residual
+            elif has_disc:
+                parts["minority_and_other_unseparated"] = residual
+            else:
+                parts["minority_discontinued_and_other"] = residual
+                limitations.append(
+                    "Yahoo does not split the step from pretax income less tax to net income into non-controlling "
+                    "interests, discontinued operations and other items, so this amount is UNIDENTIFIED: it is not "
+                    "evidence of one-off or non-operating items. Consolidated profit and profit attributable to "
+                    "shareholders cannot be separated from this data; read the annual report's income statement.")
             if cur["pretax_income"] > 0 and old["pretax_income"] > 0:
                 findings.append(
                     f"Effective tax rate: {old['tax_provision'] / old['pretax_income'] * 100:.1f}% -> "
@@ -758,14 +819,26 @@ def _profit_bridge(
             limitations.append("Pretax income or tax is missing, so financial items, tax and other items cannot be separated.")
         attribution = [
             {"item": name, "contribution_to_net_income_change": format_amount(value, currency),
-             "share_of_net_income_change_percent": f"{value / ni_change * 100:.0f}%" if ni_change else None}
+             "share_of_net_income_change_percent": f"{value / ni_change * 100:.0f}%" if ni_change else None,
+             **({"what_it_is": BRIDGE_ITEM_MEANING[name]} if name in BRIDGE_ITEM_MEANING else {})}
             for name, value in parts.items()
         ]
+        residual_names = [n for n in parts if n in BRIDGE_RESIDUAL_ITEMS]
+        residual_change = sum(parts[n] for n in residual_names)
+        needs_report = bool(ni_change) and bool(residual_names) and abs(residual_change) / abs(ni_change) >= 0.3
+        if needs_report:
+            findings.append(
+                f"{abs(residual_change / ni_change) * 100:.0f}% of the net income change "
+                f"({format_amount(residual_change, currency)}) sits in {' / '.join(n.replace('_', ' ') for n in residual_names)}. "
+                "Its nature is not established by this data: do not call it one-off or non-operating; read the "
+                "company's annual report or interim report income statement and notes (profit attributable to owners of "
+                "the parent vs non-controlling interests, discontinued operations, impairments).")
         if not ni_change:
             origin = "no_change"
         else:
             operating_share = op_change / ni_change
-            origin = ("mainly_operating_income" if operating_share >= 0.7
+            origin = ("mainly_minority_discontinued_or_other" if residual_names and residual_change / ni_change >= 0.5
+                      else "mainly_operating_income" if operating_share >= 0.7
                       else "mainly_below_operating_income" if (ni_change - op_change) / ni_change >= 0.7
                       else "mixed")
         if cur.get("revenue") and old.get("revenue"):
@@ -786,11 +859,12 @@ def _profit_bridge(
         comparisons.append({
             "comparison": label, "current_period": f"{now_name} {now_end}", "prior_period": f"{before_name} {before_end}",
             "lines": item_lines, "net_income_change_attribution": attribution, "origin_of_net_income_change": origin,
-            "cost_ratios_to_revenue": ratios, "findings": findings, "limitations": limitations,
+            "cost_ratios_to_revenue": ratios, "consolidated_vs_attributable": consolidated,
+            "report_check_needed": needs_report, "findings": findings, "limitations": limitations,
         })
     if not comparisons:
         return None
-    return {"currency": currency, "comparisons": comparisons, "note": BRIDGE_NOTE}
+    return {"currency": currency, "net_income_line": net_income_line, "comparisons": comparisons, "note": BRIDGE_NOTE}
 
 
 def _cash_flow_context(

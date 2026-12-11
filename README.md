@@ -37,7 +37,8 @@ portfolio_manager (LlmAgent, talks to the user)
  ├─ tools: get_portfolio_valuation, get_portfolio_overview, create_scenario, refresh_market_data
  ├─ AgentTool → financial_analyst : get_company_fundamentals, get_financial_analysis, compare_companies,
  │                                  research_financial_development, assess_bank_capital
- ├─ AgentTool → news_analyst      : get_company_news, search_company_news (non-holdings, on request)
+ ├─ AgentTool → news_analyst      : get_company_news, search_company_news (non-holdings, on request),
+ │                                  research_company_development (official-source check, any company)
  ├─ AgentTool → risk_analyst      : get_portfolio_risk, compare_scenario_risk
  └─ AgentTool → full_portfolio_analysis (SequentialAgent)
         ├─ ParallelAgent: financial_analyst | news_analyst | risk_analyst
@@ -183,11 +184,18 @@ Dependencies point one way: `data` ← `analytics` ← `tools` ← `agents` ← 
   figures (flagged, not corrected). Yahoo has no previous-year TTM when it returns fewer than eight
   quarters (growth then falls back to fiscal year vs prior fiscal year, never FY vs TTM), and no CET1 or
   net interest margin: CET1 is researched from the bank's own disclosures and compared with its
-  requirement by `assess_bank_capital`.
-- Research depends on free web search, which is intermittent; SEC EDGAR's API rejects anonymous
-  clients, so filings are found only through search. PDFs are capped (120 pages, 25 MB), paywalled or
-  script-rendered pages cannot be read, and passage selection is keyword-based. Whether a passage
-  really explains a figure is for the model to judge, labelled as confirmed/plausible/unverified.
+  requirement by `assess_bank_capital` (which checks each figure against the retrieved passages and does
+  not add the conservation buffer to the stress capital buffer under the US Standardized approach).
+- The profit bridge splits non-controlling interests and discontinued operations only when Yahoo
+  reports those lines; otherwise that amount is labelled unidentified and the annual report must be read.
+- News ranking is a keyword heuristic (materiality score, impact channels, implication hint), not a judgement.
+- Research depends on free web search, which is intermittent and slow (20-60 s per query; a research call
+  takes 1-3 minutes). Documents are opened and read in full (PDFs up to 450 pages / 120 s, keeping page numbers);
+  report links on official investor-relations index pages are followed. Script-rendered pages (e.g. abc.xyz) have
+  no readable text: their links are followed, the page itself is reported as unreadable. SEC EDGAR (`www.sec.gov`)
+  refuses clients that do not identify themselves: set `SEC_USER_AGENT` in `.env` ("Your Name your@email") or
+  SEC filings are listed as not inspected. Passage selection is keyword-based; whether a passage really explains a
+  figure is for the model to judge, labelled CONFIRMED / INTERPRETATION / UNVERIFIED HYPOTHESIS.
 - Risk uses one year of daily history and today's weights; it describes the past only.
 - Scenarios can change quantities, remove existing holdings or apply an assumed instantaneous price
   move to them (follow-ups build on an earlier scenario with `base_scenario_id`); they cannot add new

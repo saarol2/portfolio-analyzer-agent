@@ -20,11 +20,13 @@ def create_lehmus_model() -> LiteLlm:
         if configured_model.startswith("openai/")
         else f"openai/{configured_model}"
     )
+    raw_timeout = os.getenv("LEHMUS_TIMEOUT", "").strip()
+    timeout = int(raw_timeout) if raw_timeout.isdigit() and int(raw_timeout) > 0 else 150
     return LiteLlm(
         model=model_name,
         api_base=base_url,
         api_key=api_key,
-        timeout=90,
+        timeout=timeout,
         num_retries=0,
     )
 

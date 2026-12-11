@@ -1,5 +1,6 @@
 """Tools owned by the Risk Analyst: deterministic portfolio and scenario risk."""
 
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from typing import Callable
 
@@ -50,24 +51,26 @@ def build_risk_report(
         sector = sectors.get(key, NOT_REPORTED)
         sector_weights[sector] = sector_weights.get(sector, Decimal("0")) + holding.allocation_percent
         r = risk_by_key[key]
-        holdings.append(
-            {
-                "symbol": holding.symbol,
-                "exchange": holding.exchange,
-                "currency": holding.currency,
-                "sector": sector,
-                "quantity": str(holding.quantity),
-                "assumed_price_change_percent": _num(shocks[holding.symbol.casefold()])
-                if holding.symbol.casefold() in shocks else None,
-                "weight_percent": _num(holding.allocation_percent),
-                "market_value_base": _num(holding.market_value_base),
-                "annualized_volatility_percent": _num(r.annualized_volatility_percent),
-                "maximum_drawdown_percent": _num(r.maximum_drawdown_percent),
-                "history_start": _iso(r.start_date),
-                "history_end": _iso(r.end_date),
-                "return_observations": r.observations,
-            }
-        )
+        entry: dict[str, object] = {
+            "symbol": holding.symbol,
+            "exchange": holding.exchange,
+            "currency": holding.currency,
+            "sector": sector,
+            "quantity": str(holding.quantity),
+            "weight_percent": _num(holding.allocation_percent),
+            "market_value_base": _num(holding.market_value_base),
+            "annualized_volatility_percent": _num(r.annualized_volatility_percent),
+            "maximum_drawdown_percent": _num(r.maximum_drawdown_percent),
+            "history_start": _iso(r.start_date),
+            "history_end": _iso(r.end_date),
+            "return_observations": r.observations,
+        }
+        if shocks:
+            entry["assumed_price_change_percent"] = (
+                _num(shocks[holding.symbol.casefold()])
+                if holding.symbol.casefold() in shocks else None
+            )
+        holdings.append(entry)
     holdings.sort(key=lambda h: -(h["weight_percent"] or 0))
     hhi = float(valuation.concentration_hhi)
     return {
@@ -113,16 +116,9 @@ def build_risk_report(
 
 
 CONTRIBUTION_NOTES = (
-    "Contribution to portfolio risk is calculated from the covariance of daily returns and today's weights, so it "
-    "includes correlations: a holding's contribution = its weight x its covariance with the whole portfolio. "
-    "contribution_percent adds up to 100 and contribution_to_volatility_percent adds up to the portfolio's "
-    "annualized volatility.",
-    "Standalone volatility is how much a stock moves on its own; a stock with high standalone volatility can contribute "
-    "little (small weight, or low correlation with the rest) and a calmer stock can contribute a lot (large weight, "
-    "moves with the rest). Rank risk drivers by contribution_percent, never by standalone volatility or weight alone.",
-    "Maximum drawdown is a historical peak-to-trough fall of one stock; it is not that stock's contribution to today's "
-    "portfolio risk. Low correlation reduces risk in this historical sample but is not a guaranteed hedge: correlations "
-    "change over time and tend to rise in market stress, and diversification depends on the whole portfolio.",
+    "Covariance-based risk contribution (weight x covariance with portfolio): contribution_percent sums to 100 and contribution_to_volatility_percent sums to portfolio volatility.",
+    "Rank risk drivers by contribution_percent, never by standalone volatility or weight alone (correlations matter).",
+    "Maximum drawdown is one stock's historical fall, not that stock's contribution to today's risk. Low correlation is not a guaranteed hedge; correlations can rise in stress.",
 )
 
 
@@ -216,19 +212,33 @@ def make_risk_tools(data: MarketDataService) -> list[Callable]:
             description, portfolio = st.load_scenario(state, scenario_id)
             price_changes = st.load_scenario_price_changes(state, scenario_id)
 
-        sectors: dict[tuple[str, str], str] = {}
-        gaps: list[str] = []
-        for holding in portfolio.holdings:
+        holdings_list = list(portfolio.holdings)
+
+        def fetch_sector(holding):
             key = (holding.symbol, holding.exchange)
             try:
                 company = data.get_fundamentals(conversation_id, provider_symbols[key]).value
             except FundamentalsError as error:
-                gaps.append(f"Sector unavailable for {holding.symbol}: {error}")
-                sectors[key] = NOT_REPORTED
-                continue
-            sectors[key] = company.sector or NOT_REPORTED
-            if company.sector is None:
-                gaps.append(f"Yahoo Finance did not report a sector for {holding.symbol}.")
+                return key, NOT_REPORTED, f"Sector unavailable for {holding.symbol}: {error}"
+            sector = company.sector or NOT_REPORTED
+            gap = (
+                f"Yahoo Finance did not report a sector for {holding.symbol}."
+                if company.sector is None else None
+            )
+            return key, sector, gap
+
+        if len(holdings_list) <= 1:
+            sector_results = [fetch_sector(h) for h in holdings_list]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(holdings_list))) as pool:
+                sector_results = list(pool.map(fetch_sector, holdings_list))
+
+        sectors: dict[tuple[str, str], str] = {}
+        gaps: list[str] = []
+        for key, sector, gap in sector_results:
+            sectors[key] = sector
+            if gap is not None:
+                gaps.append(gap)
         valuation, risk = calculate_analysis(portfolio, snapshot.value, price_changes)
         report = build_risk_report(
             valuation, risk, sectors, frequency=data.interval, lookback=data.period,

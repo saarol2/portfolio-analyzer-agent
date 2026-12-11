@@ -48,7 +48,7 @@ class AgentTreeTests(unittest.TestCase):
     def test_each_specialist_only_has_its_own_tools(self) -> None:
         agents = self.agent_tools()
         self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "get_financial_analysis", "compare_companies", "research_financial_development", "assess_bank_capital"})
-        self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news", "search_company_news"})
+        self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news", "search_company_news", "research_company_development"})
         self.assertEqual(tool_names(agents["risk_analyst"]), {"get_portfolio_risk", "compare_scenario_risk"})
 
     def test_manager_instruction_separates_general_questions_from_portfolio_ones(self) -> None:
@@ -440,7 +440,7 @@ class SourcePassthroughTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_evidence_is_stated_explicitly_not_papered_over(self) -> None:
         result = await (await self.chat()).ask("Explain AAA's capital expenditure increase")
         self.assertIn("no relevant source was found", result.text)
-        self.assertIn("UNCONFIRMED", result.text)
+        self.assertIn("UNVERIFIED HYPOTHESIS", result.text)
 
     async def test_irrelevant_sources_are_not_appended_and_labels_are_ceilinged(self) -> None:
         from datetime import date
@@ -467,7 +467,7 @@ class SourcePassthroughTests(unittest.IsolatedAsyncioTestCase):
         news = "https://news.example/aaa-capex"
         page = Page(news, "AAA capex", "AAA said capital expenditures rose because of investments in data centers. " * 3, None, NOW)
         result = await (await self.chat(research_client=FakeResearch([SearchHit("n", news)], {news: page}))).ask("Why did AAA's capital expenditure rise?")
-        self.assertIn("at most PLAUSIBLE: data centers", result.text)
+        self.assertIn("at most INTERPRETATION: data centers", result.text)
         self.assertNotIn("CONFIRMED", result.text.replace("UNCONFIRMED", ""))
 
     async def test_a_source_the_answer_already_links_is_not_repeated(self) -> None:

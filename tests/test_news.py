@@ -109,14 +109,16 @@ class YahooFinanceNewsProviderTests(unittest.TestCase):
         self.assertTrue(any("publication date" in warning for warning in result.warnings))
         self.assertTrue(any("source URL" in warning for warning in result.warnings))
 
-    def test_raises_for_empty_news_and_yahoo_provider_errors(self) -> None:
+    def test_empty_news_returns_empty_result_and_yahoo_errors_raise(self) -> None:
         empty_ticker = Mock()
         empty_ticker.news = []
-        with self.assertRaises(NewsUnavailable):
-            YahooFinanceNewsProvider(
-                lambda _: empty_ticker,
-                clock=lambda: self.as_of,
-            ).get_company_news("EXM")
+        result = YahooFinanceNewsProvider(
+            lambda _: empty_ticker,
+            clock=lambda: self.as_of,
+        ).get_company_news("EXM")
+        self.assertEqual(result.provider_symbol, "EXM")
+        self.assertEqual(result.articles, ())
+        self.assertTrue(any("within the last 30 days" in w for w in result.warnings))
 
         class FailingTicker:
             @property
@@ -203,14 +205,14 @@ class YahooFinanceNewsProviderTests(unittest.TestCase):
             },
         ]
 
-        with self.assertRaisesRegex(
-            NewsUnavailable,
-            "within the last 30 days.*2 article\\(s\\) were older",
-        ):
-            YahooFinanceNewsProvider(
-                lambda _: ticker,
-                clock=lambda: self.as_of,
-            ).get_company_news("EXM")
+        result = YahooFinanceNewsProvider(
+            lambda _: ticker,
+            clock=lambda: self.as_of,
+        ).get_company_news("EXM")
+        self.assertEqual(result.articles, ())
+        self.assertTrue(
+            any("within the last 30 days" in w and "2 article(s) were older" in w for w in result.warnings)
+        )
 
     def test_requires_positive_freshness_window(self) -> None:
         with self.assertRaises(ValueError):
