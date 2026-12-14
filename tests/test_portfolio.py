@@ -109,6 +109,34 @@ class PortfolioCsvTests(unittest.TestCase):
             )
         self.assertIn("no holdings", str(error.exception))
 
+    def test_resolves_common_european_and_major_exchange_aliases(self) -> None:
+        from portfolio_analyzer.data.symbols import resolve_yahoo_symbols
+
+        csv_text = (
+            "Symbol,Exchange,Quantity,AverageCostPerShare,Currency\n"
+            "SAP.DE,XETRA,3,250.00,EUR\n"
+            "ASML,AMS,2,700.00,EUR\n"
+            "ROP,SWX,2,280.00,CHF\n"
+            "AZN,LSE,5,100.00,GBP\n"
+            "MC,PAR,1,600.00,EUR\n"
+            "EQNR,OSL,10,250.00,NOK\n"
+            "SAN,MAD,20,4.50,EUR\n"
+            "UCG,MIL,10,35.00,EUR\n"
+            "RY,TSX,4,150.00,CAD\n"
+        )
+        portfolio = parse_portfolio_csv(io.StringIO(csv_text))
+        resolved = resolve_yahoo_symbols(portfolio)
+
+        self.assertEqual(resolved[("SAP.DE", "XETRA")], "SAP.DE")
+        self.assertEqual(resolved[("ASML", "AMS")], "ASML.AS")
+        self.assertEqual(resolved[("ROP", "SWX")], "ROP.SW")
+        self.assertEqual(resolved[("AZN", "LSE")], "AZN.L")
+        self.assertEqual(resolved[("MC", "PAR")], "MC.PA")
+        self.assertEqual(resolved[("EQNR", "OSL")], "EQNR.OL")
+        self.assertEqual(resolved[("SAN", "MAD")], "SAN.MC")
+        self.assertEqual(resolved[("UCG", "MIL")], "UCG.MI")
+        self.assertEqual(resolved[("RY", "TSX")], "RY.TO")
+
 
 if __name__ == "__main__":
     unittest.main()

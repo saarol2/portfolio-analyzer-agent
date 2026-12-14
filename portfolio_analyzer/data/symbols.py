@@ -21,10 +21,38 @@ _EXCHANGE_ALIASES_TO_MIC = {
     "NYSE": "XNYS",
     "SFB": "XSTO",
     "STO": "XSTO",
+    "STOCKHOLM": "XSTO",
     "CPH": "XCSE",
+    "CSE": "XCSE",
+    "COPENHAGEN": "XCSE",
     "HEL": "XHEL",
     "XHEL": "XHEL",
     "HELSINKI": "XHEL",
+    "OSL": "XOSL",
+    "OSE": "XOSL",
+    "XETRA": "XETR",
+    "ETR": "XETR",
+    "GER": "XETR",
+    "FRA": "XFRA",
+    "AMS": "XAMS",
+    "AEB": "XAMS",
+    "SWX": "XSWX",
+    "SIX": "XSWX",
+    "EBS": "XSWX",
+    "LSE": "XLON",
+    "LON": "XLON",
+    "PAR": "XPAR",
+    "EPA": "XPAR",
+    "BRU": "XBRU",
+    "EBR": "XBRU",
+    "MAD": "BMEX",
+    "BME": "BMEX",
+    "XMAD": "BMEX",
+    "MIL": "MTAA",
+    "BIT": "MTAA",
+    "XMIL": "MTAA",
+    "TSX": "XTSE",
+    "TSE": "XTSE",
 }
 _FALLBACK_MIC_TO_YAHOO_SUFFIX = {
     "XNAS": "",
@@ -32,6 +60,17 @@ _FALLBACK_MIC_TO_YAHOO_SUFFIX = {
     "XSTO": "ST",
     "XCSE": "CO",
     "XHEL": "HE",
+    "XOSL": "OL",
+    "XETR": "DE",
+    "XFRA": "F",
+    "XAMS": "AS",
+    "XSWX": "SW",
+    "XLON": "L",
+    "XPAR": "PA",
+    "XBRU": "BR",
+    "BMEX": "MC",
+    "MTAA": "MI",
+    "XTSE": "TO",
 }
 
 
@@ -122,7 +161,7 @@ def resolve_yahoo_symbols(
                 f"{holding.symbol}; add an override with a symbol map file."
             )
         symbol = holding.symbol
-        existing_suffix = symbol.rpartition(".")[2].upper()
+        existing_suffix = symbol.rpartition(".")[2].upper() if "." in symbol else ""
         if existing_suffix not in known_suffixes and suffix:
             symbol += f".{suffix}"
         resolved[key] = symbol

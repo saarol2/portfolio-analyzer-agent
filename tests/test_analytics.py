@@ -213,6 +213,52 @@ class PortfolioRiskTests(unittest.TestCase):
                 {"GBP": {date(2025, 1, 3): 1.1}},
             )
 
+    def test_skips_boundary_dates_without_matching_fx_rate_and_warns(self) -> None:
+        """Stock 1y history can start 1 trading day earlier than 24h FX 1y history on Mondays."""
+        portfolio = parse_portfolio_csv(_csv("NVDA,NASDAQ,2,100,USD\nSAP,XETRA,1,200,EUR\n"))
+        histories = {
+            ("NVDA", "NASDAQ"): _history(
+                "NVDA",
+                (
+                    ("2025-12-12", 100, 100),  # Friday before FX 1y window starts
+                    ("2025-12-15", 102, 102),
+                    ("2025-12-16", 105, 105),
+                    ("2025-12-17", 103, 103),
+                ),
+            ),
+            ("SAP", "XETRA"): _history(
+                "SAP.DE",
+                (
+                    ("2025-12-15", 200, 200),
+                    ("2025-12-16", 204, 204),
+                    ("2025-12-17", 202, 202),
+                ),
+            ),
+        }
+        fx_by_date = {
+            "USD": {
+                date(2025, 12, 15): 0.90,
+                date(2025, 12, 16): 0.91,
+                date(2025, 12, 17): 0.90,
+            }
+        }
+        valuation = calculate_valuation(
+            portfolio, histories, {"EUR": 1, "USD": 0.90}, base_currency="EUR"
+        )
+
+        result = calculate_risk(portfolio, valuation, histories, fx_by_date)
+
+        self.assertIsNotNone(result.annualized_volatility_percent)
+        self.assertIsNotNone(result.maximum_drawdown_percent)
+        self.assertEqual((result.start_date, result.end_date), (date(2025, 12, 15), date(2025, 12, 17)))
+        self.assertEqual(result.observations, 2)
+        self.assertTrue(any("2025-12-12" in w and "NVDA" in w for w in result.warnings))
+
+        # Still fails explicitly if ZERO dates overlap with FX rates.
+        disjoint_fx = {"USD": {date(2026, 1, 5): 0.90}}
+        with self.assertRaisesRegex(PortfolioAnalyticsError, "Missing dated FX rate for USD on 2025-12-12"):
+            calculate_risk(portfolio, valuation, histories, disjoint_fx)
+
 
 def _csv(holdings: str) -> io.StringIO:
     return io.StringIO(

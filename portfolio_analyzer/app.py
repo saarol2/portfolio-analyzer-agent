@@ -252,14 +252,17 @@ class PortfolioChat:
         self,
         *,
         model: Any = None,
+        fast_model: Any = None,
         data: MarketDataService | None = None,
         enable_timing: bool | None = None,
         tool_workers: int = 4,
     ) -> None:
         if model is None:
-            from .llm import create_lehmus_model
+            from .llm import create_lehmus_fast_model, create_lehmus_model
 
             model = create_lehmus_model()
+            if fast_model is None:
+                fast_model = create_lehmus_fast_model()
         enabled = timing_enabled_from_env() if enable_timing is None else enable_timing
         self._timing = TimingCollector(enabled=enabled)
         self._tool_workers = max(1, tool_workers)
@@ -268,7 +271,7 @@ class PortfolioChat:
         self._trace = TraceRecorder(timing=self._timing)
         self._sessions = InMemorySessionService()
         self._runner = Runner(
-            agent=create_portfolio_manager(model, self.data),
+            agent=create_portfolio_manager(model, self.data, fast_model=fast_model),
             app_name=APP_NAME,
             session_service=self._sessions,
             plugins=[self._trace],

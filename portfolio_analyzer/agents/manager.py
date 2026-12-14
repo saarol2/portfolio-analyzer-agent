@@ -31,7 +31,7 @@ Routing rules:
 - Call only needed specialist(s); never claim you consulted one unless called this turn.
 - What-if scenarios: call create_scenario first, then ask risk_analyst to compare with the real portfolio. Scenarios modify EXISTING holdings only (share quantities, removal, or instantaneous price move); never offer to add new holdings. For follow-up tweaks, pass `base_scenario_id` to keep earlier assumptions and restate all assumptions; never use change_percent to represent a price move. Real holdings never change; explain that price moves shift weights and recalculated historical volatility/drawdown apply new weights to past returns (not a forecast; a lower value does not mean safer).
 - Vague comparison ("Which company is the best?"): do not refuse and do not ask for company names. State the answer depends on the criteria, delegate to financial_analyst a comparison on financial strength, profitability, growth, valuation and business quality, and present a reasoned assessment with criteria and limits rather than an objective fact.
-- On specialist market-data retrieval failure (missing prices/statements), call refresh_market_data and retry that specialist once before reporting what is incomplete. NEVER call refresh_market_data or restart a full specialist analysis after a specialist model timeout/error (`MODEL_FAILURE_RECOVERY`), partial research timeout, or research budget exhaustion—preserve already-retrieved evidence/figures, state what timed out, and never repeat completed research. When the user asks for current/fresh data, call refresh_market_data first.
+- On specialist market-data retrieval failure (missing prices/statements), call refresh_market_data and retry that specialist once before reporting what is incomplete (retry ONLY the failed specialist—never re-run full_portfolio_analysis). NEVER call refresh_market_data or restart a full specialist analysis after a specialist model timeout/error (`MODEL_FAILURE_RECOVERY`), partial research timeout, or research budget exhaustion—preserve already-retrieved evidence/figures, state what timed out, and never repeat completed research. When the user asks for current/fresh data, call refresh_market_data first.
 
 Answering:
 - Ground every figure/claim in specialist output; report missing data/failures and cache age plainly; ask if ambiguous; give no buy/sell/hold or personalised financial advice.
@@ -43,7 +43,8 @@ Answering:
 """
 
 
-def create_portfolio_manager(model, data: MarketDataService) -> LlmAgent:
+def create_portfolio_manager(model, data: MarketDataService, *, fast_model=None) -> LlmAgent:
+    specialist_fast = fast_model if fast_model is not None else model
     return LlmAgent(
         name="portfolio_manager",
         model=model,
@@ -52,9 +53,9 @@ def create_portfolio_manager(model, data: MarketDataService) -> LlmAgent:
         tools=[
             *make_manager_tools(data),
             AgentTool(agent=create_financial_analyst(model, data)),
-            AgentTool(agent=create_news_analyst(model, data)),
-            AgentTool(agent=create_risk_analyst(model, data)),
-            AgentTool(agent=create_full_analysis(model, data)),
+            AgentTool(agent=create_news_analyst(specialist_fast, data)),
+            AgentTool(agent=create_risk_analyst(specialist_fast, data)),
+            AgentTool(agent=create_full_analysis(model, data, fast_model=specialist_fast)),
         ],
         on_model_error_callback=model_failure_fallback,
         on_tool_error_callback=tool_failure_fallback,

@@ -46,8 +46,9 @@ class FindingsCollector(BaseAgent):
         )
 
 
-def create_full_analysis(model, data: MarketDataService) -> SequentialAgent:
+def create_full_analysis(model, data: MarketDataService, *, fast_model=None) -> SequentialAgent:
     """ParallelAgent (independent specialists) followed by the collector."""
+    specialist_fast = fast_model if fast_model is not None else model
     return SequentialAgent(
         name="full_portfolio_analysis",
         description=(
@@ -60,8 +61,8 @@ def create_full_analysis(model, data: MarketDataService) -> SequentialAgent:
                 name="parallel_specialists",
                 sub_agents=[
                     create_financial_analyst(model, data, overview=True),
-                    create_news_analyst(model, data, overview=True),
-                    create_risk_analyst(model, data, overview=True),
+                    create_news_analyst(specialist_fast, data, overview=True),
+                    create_risk_analyst(specialist_fast, data, overview=True),
                 ],
             ),
             FindingsCollector(name="findings_collector"),

@@ -7,18 +7,50 @@ three specialists (Financial, News, Risk) and combines their findings.
 
 ```
 pip install -r requirements.txt          # Python env with google-adk 2.x
-copy .env.example .env                   # then fill in LEHMUS_API_KEY / BASE_URL / MODEL
-python -m portfolio_analyzer portfolio.csv [--base-currency EUR] [--trace]
+copy .env.example .env                   # then fill in LEHMUS_API_KEY / BASE_URL / MODEL / FAST_MODEL
+python -m portfolio_analyzer portfolio.csv [--base-currency EUR] [--symbol-map map.json] [--trace] [--timing]
 python -m unittest discover -s tests     # offline tests, no network or API key needed
 ```
 
-Portfolio CSV (one row per holding):
+### Creating a portfolio CSV
 
-```
+If you write the CSV by hand rather than exporting from a broker, create a UTF-8 comma-separated
+file with these exact five columns (no missing or extra columns, one row per holding):
+
+```csv
 Symbol,Exchange,Quantity,AverageCostPerShare,Currency
 GOOGL,NASDAQ,5,175.00,USD
-ATCO-A,SFB,20,145.00,SEK
+ATCO-B,SFB,20,145.00,SEK
+SAP,XETRA,3,250.00,EUR
+ASML,AMS,2,700.00,EUR
+ROP,SWX,2,280.00,CHF
 ```
+
+Formatting and mapping rules:
+
+- **Numbers:** use a dot (`.`) as decimal separator with no currency symbols or thousands separators;
+  `Quantity` and `AverageCostPerShare` must be positive, and `(Symbol, Exchange)` pairs must be unique.
+- **Currency:** use the stock's **trading/listing currency** (supported: `AUD`, `CAD`, `CHF`, `DKK`,
+  `EUR`, `GBP`, `JPY`, `NOK`, `SEK`, `USD`). The analyzer converts values to `--base-currency` automatically.
+- **Exchange:** accepts any ISO 10383 MIC code supported by Yahoo Finance (e.g. `XNAS`, `XNYS`, `XSTO`,
+  `XCSE`, `XHEL`, `XOSL`, `XETR`, `XAMS`, `XSWX`, `XLON`, `XPAR`, `XBRU`, `BMEX`, `MTAA`, `XTSE`) or
+  common aliases (`NASDAQ`, `NYSE`, `SFB`/`STO`, `CPH`/`CSE`, `HEL`/`HELSINKI`, `OSL`, `XETRA`/`ETR`,
+  `FRA`, `AMS`, `SWX`/`SIX`, `LSE`, `PAR`/`EPA`, `BRU`, `MAD`, `MIL`, `TSX`).
+- **Symbol suffix:** you do not need to include the Yahoo exchange suffix (e.g. `ASML,AMS` resolves to
+  `ASML.AS`), though an already-suffixed symbol like `SAP.DE,XETRA` is preserved without duplicating `.DE`.
+- **Yahoo ticker overrides (`--symbol-map`):** if Yahoo Finance uses a different ticker than your broker
+  (for example, Roche *Genussscheine* is `ROG` on SIX but `ROP.SW` on Yahoo), pass a JSON file keyed by
+  `SYMBOL|EXCHANGE`:
+
+  ```json
+  {
+    "ROG|SWX": "ROP.SW"
+  }
+  ```
+
+  ```
+  python -m portfolio_analyzer portfolio.csv --symbol-map symbol_map.json
+  ```
 
 Answers are rendered with [Rich](https://github.com/Textualize/rich) (Markdown, tables, links, a
 spinner) when run in a terminal; when output is piped or redirected they are printed as plain

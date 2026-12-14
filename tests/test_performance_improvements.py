@@ -273,6 +273,7 @@ class OverviewInstructionsAndPromptTests(unittest.TestCase):
             {"get_company_news", "search_company_news", "research_company_development"},
         )
         self.assertIn("research_company_development", news.INSTRUCTION)
+        self.assertIn("do NOT call research_company_development", news.INSTRUCTION)
 
     def test_overview_risk_analyst_drops_scenario_tool_and_instructions(self) -> None:
         overview_agent = risk.create_risk_analyst(ScriptedLlm(), make_data()[0], overview=True)
@@ -440,6 +441,58 @@ class PayloadAndTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(warm_y["fresh_requests"], 0)
         self.assertGreater(warm_y["cache_hits"], 0)
         self.assertIn("[timing]", cold.timing.format_report())
+
+
+class ModelRoutingTests(unittest.TestCase):
+    def test_fast_model_is_assigned_to_news_and_risk_analysts_only(self) -> None:
+        from google.adk.tools import AgentTool
+        from portfolio_analyzer.agents import create_portfolio_manager
+
+        main_model = ScriptedLlm()
+        fast_model = ScriptedLlm()
+        mgr = create_portfolio_manager(main_model, make_data()[0], fast_model=fast_model)
+
+        self.assertIs(mgr.model, main_model)
+        agent_tools = {t.agent.name: t.agent for t in mgr.tools if isinstance(t, AgentTool)}
+        self.assertIs(agent_tools["financial_analyst"].model, main_model)
+        self.assertIs(agent_tools["news_analyst"].model, fast_model)
+        self.assertIs(agent_tools["risk_analyst"].model, fast_model)
+
+        parallel = agent_tools["full_portfolio_analysis"].sub_agents[0]
+        overview_agents = {a.name: a for a in parallel.sub_agents}
+        self.assertIs(overview_agents["financial_analyst"].model, main_model)
+        self.assertIs(overview_agents["news_analyst"].model, fast_model)
+        self.assertIs(overview_agents["risk_analyst"].model, fast_model)
+
+    def test_create_lehmus_fast_model_reads_env_and_requires_setting(self) -> None:
+        import os
+        from unittest import mock
+        from portfolio_analyzer import llm
+
+        with mock.patch.object(llm, "load_dotenv"), mock.patch.dict(
+            os.environ,
+            {
+                "LEHMUS_API_KEY": "k",
+                "LEHMUS_BASE_URL": "https://lehmus.example/v1",
+                "LEHMUS_MODEL": "main-model",
+                "LEHMUS_FAST_MODEL": "fast-model",
+            },
+            clear=True,
+        ):
+            fast = llm.create_lehmus_fast_model()
+            self.assertEqual(fast.model, "openai/fast-model")
+
+        with mock.patch.object(llm, "load_dotenv"), mock.patch.dict(
+            os.environ,
+            {
+                "LEHMUS_API_KEY": "k",
+                "LEHMUS_BASE_URL": "https://lehmus.example/v1",
+                "LEHMUS_MODEL": "main-model",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Missing LEHMUS_FAST_MODEL"):
+                llm.create_lehmus_fast_model()
 
 
 if __name__ == "__main__":

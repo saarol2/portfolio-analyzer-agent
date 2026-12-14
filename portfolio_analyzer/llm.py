@@ -9,12 +9,12 @@ from google.adk.models.lite_llm import LiteLlm
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def create_lehmus_model() -> LiteLlm:
+def create_lehmus_model(model_env: str = "LEHMUS_MODEL") -> LiteLlm:
     load_dotenv(PROJECT_ROOT / ".env")
 
     api_key = _required_setting("LEHMUS_API_KEY")
     base_url = _required_setting("LEHMUS_BASE_URL")
-    configured_model = _required_setting("LEHMUS_MODEL")
+    configured_model = _required_setting(model_env)
     model_name = (
         configured_model
         if configured_model.startswith("openai/")
@@ -29,6 +29,11 @@ def create_lehmus_model() -> LiteLlm:
         timeout=timeout,
         num_retries=0,
     )
+
+
+def create_lehmus_fast_model() -> LiteLlm:
+    """Model for fast, lighter-weight specialists (News Analyst and Risk Analyst)."""
+    return create_lehmus_model("LEHMUS_FAST_MODEL")
 
 
 def _required_setting(name: str) -> str:

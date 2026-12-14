@@ -267,7 +267,13 @@ def calculate_risk(
                 f"Missing price history for {holding.symbol}/{holding.exchange}."
             )
         daily_fx_rates = fx_rates_by_date.get(holding.currency)
+        if holding.currency != base_currency and not daily_fx_rates:
+            first_date = history.bars[0].date if history.bars else "unknown date"
+            raise PortfolioAnalyticsError(
+                f"Missing dated FX rate for {holding.currency} on {first_date}."
+            )
         prices: dict[date, float] = {}
+        missing_fx_dates: list[date] = []
         for bar in history.bars:
             if bar.adjusted_close is None:
                 raise PortfolioAnalyticsError(
@@ -280,10 +286,9 @@ def calculate_risk(
             if holding.currency == base_currency:
                 fx_rate = 1.0
             else:
-                if daily_fx_rates is None or bar.date not in daily_fx_rates:
-                    raise PortfolioAnalyticsError(
-                        f"Missing dated FX rate for {holding.currency} on {bar.date}."
-                    )
+                if bar.date not in daily_fx_rates:
+                    missing_fx_dates.append(bar.date)
+                    continue
                 fx_rate = _positive_float(
                     daily_fx_rates[bar.date],
                     name=f"FX rate for {holding.currency} on {bar.date}",
@@ -291,8 +296,19 @@ def calculate_risk(
             prices[bar.date] = adjusted_close * fx_rate
 
         if not prices:
+            if missing_fx_dates:
+                raise PortfolioAnalyticsError(
+                    f"Missing dated FX rate for {holding.currency} on {missing_fx_dates[0]}."
+                )
             raise PortfolioAnalyticsError(
                 f"Price history for {holding.symbol}/{holding.exchange} is empty."
+            )
+        if missing_fx_dates:
+            sample = ", ".join(d.isoformat() for d in missing_fx_dates[:3])
+            suffix = ", ..." if len(missing_fx_dates) > 3 else ""
+            warnings.append(
+                f"Skipped {len(missing_fx_dates)} date(s) for {holding.symbol} without a matching "
+                f"{holding.currency}/{base_currency} FX rate ({sample}{suffix})."
             )
         risk_prices[key] = prices
         returns = _returns(prices)
