@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-from pathlib import Path
 from typing import Callable, Sequence
 
 from rich.console import Console
@@ -12,8 +11,6 @@ from rich.panel import Panel
 from .app import PortfolioChat, TurnResult
 from .data.portfolio import PortfolioCsvError
 from .data.symbols import SymbolMapError, YahooSymbolResolutionError
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 HELP = """\
 Commands:
@@ -146,12 +143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Chat with a Portfolio Manager agent about your stock portfolio."
     )
-    parser.add_argument(
-        "portfolio",
-        nargs="?",
-        default=str(PROJECT_ROOT / "mock_positions.csv"),
-        help="Portfolio CSV path (default: mock_positions.csv).",
-    )
+    parser.add_argument("portfolio", help="Path to the portfolio CSV file.")
     parser.add_argument("--symbol-map", help="JSON file overriding Yahoo tickers, keyed by SYMBOL|EXCHANGE.")
     parser.add_argument("--base-currency", default="EUR", help="Reporting currency (default: EUR).")
     parser.add_argument("--trace", action="store_true", help="Show agent and tool calls for each answer.")
