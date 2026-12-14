@@ -11,7 +11,7 @@ from ..data.news import CompanyNews, NewsArticle, NewsDataError
 from ..data.research import registered_domain
 from ..data.service import MarketDataService
 from . import state as st
-from .financial_tools import research_company, verify_company_ticker
+from .research_tools import MAX_CAUSES, research_company, verify_company_ticker
 
 _OPINION = (
     "price target", "analyst", "upgrade", "downgrade", "rating", "overweight", "outperform",
@@ -204,7 +204,7 @@ def make_news_tools(data: MarketDataService) -> list[Callable]:
         )
         if error_msg or symbol is None or profile is None:
             return {"status": "error", "message": error_msg or "Company could not be verified."}
-        causes = [c.strip() for c in (candidate_causes or []) if c.strip()][:8]
+        causes = [c.strip() for c in (candidate_causes or []) if c.strip()][:MAX_CAUSES]
         result = await research_company(
             data,
             state,
