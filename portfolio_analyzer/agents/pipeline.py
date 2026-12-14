@@ -60,7 +60,7 @@ def create_full_analysis(model, data: MarketDataService, *, fast_model=None) -> 
             ParallelAgent(
                 name="parallel_specialists",
                 sub_agents=[
-                    create_financial_analyst(model, data, overview=True),
+                    create_financial_analyst(specialist_fast, data, overview=True),
                     create_news_analyst(specialist_fast, data, overview=True),
                     create_risk_analyst(specialist_fast, data, overview=True),
                 ],

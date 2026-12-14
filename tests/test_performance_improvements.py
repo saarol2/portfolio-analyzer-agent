@@ -444,7 +444,7 @@ class PayloadAndTimingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ModelRoutingTests(unittest.TestCase):
-    def test_fast_model_is_assigned_to_news_and_risk_analysts_only(self) -> None:
+    def test_fast_model_is_assigned_to_news_risk_and_overview_specialists(self) -> None:
         from google.adk.tools import AgentTool
         from portfolio_analyzer.agents import create_portfolio_manager
 
@@ -460,7 +460,7 @@ class ModelRoutingTests(unittest.TestCase):
 
         parallel = agent_tools["full_portfolio_analysis"].sub_agents[0]
         overview_agents = {a.name: a for a in parallel.sub_agents}
-        self.assertIs(overview_agents["financial_analyst"].model, main_model)
+        self.assertIs(overview_agents["financial_analyst"].model, fast_model)
         self.assertIs(overview_agents["news_analyst"].model, fast_model)
         self.assertIs(overview_agents["risk_analyst"].model, fast_model)
 

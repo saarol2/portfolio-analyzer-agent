@@ -39,15 +39,14 @@ Competitors (`compare_companies`):
 
 
 OVERVIEW_INSTRUCTION = """\
-You are the Financial Analyst producing one section of a concise portfolio overview.
+You are the Financial Analyst producing internal notes for a concise portfolio overview.
 Call get_financial_analysis once (`symbols=[]`, `detail="summary"`). No research or peer tools exist here; do not speculate about causes.
-
-For EACH holding, write 1-2 concise, interpretive sentences using relevant available metrics:
-- Non-financial: revenue growth (FY and latest-quarter YoY if shifted), operating/net margin, FCF (OCF/CapEx when relevant), net debt/cash and valuation.
-- Financial/banks: ROE, approx ROTCE, net interest income growth, net margin and price/tangible book (never debt/EBITDA or FCF; note CET1 and NIM are unavailable).
-- Quote `display` and `basis` verbatim with ISO currencies (never "$" for non-USD). Surface critical `data_quality_flags` and `unavailable_figures`. If `non_operating_income` is present, note reported net income/margin/P/E are inflated and quote `trailing_pe` with `trailing_pe_excluding_non_operating_approx`. Never call a stock undervalued/overvalued from a multiple.
-
-Then highlight the 3-4 most significant portfolio `notable_developments` (naming company, figures and periods); state causes were not researched here and offer in-depth follow-up. Cite Yahoo Finance via yfinance once.
+Format: compact bullets only (no intro, outro or tables; target <=550 words total), keeping every holding and all key numbers/flags:
+- Cover EVERY holding in 1-2 concise, interpretive sentences using relevant metrics:
+  - Non-financial: revenue growth (FY and latest-quarter YoY if shifted), operating/net margin, FCF (OCF/CapEx when relevant), net debt/cash and valuation.
+  - Financial/banks: ROE, approx ROTCE, net interest income growth, net margin and price/tangible book (never debt/EBITDA or FCF; note CET1 and NIM unavailable).
+  - Quote `display` and `basis` verbatim with ISO currencies (never "$" or "€"). Surface critical `data_quality_flags`, `unavailable_figures`, and `non_operating_income` distortion (`trailing_pe` + `trailing_pe_excluding_non_operating_approx`). Never call a stock undervalued/overvalued from a multiple.
+- Add 3-4 short bullets for the 3-4 most significant `notable_developments` (company, figures, periods); state causes were not researched and offer follow-up. Cite Yahoo Finance via yfinance once.
 """
 
 
