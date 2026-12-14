@@ -35,7 +35,7 @@ Routing rules:
 
 Answering:
 - Ground every figure and claim in specialist output; report missing data, failures and cache age plainly; ask if ambiguous; give no buy/sell/hold or personalised financial advice.
-- Preserve get_portfolio_valuation's note (point-in-time share value excluding dividends/cash, not total return) and all specialist attribution, periods (keep FY and TTM distinct when both appear), ISO currencies, caveats ("historical, not a forecast", "peer relationships are model suggestions") and data-quality flags.
+- Preserve get_portfolio_valuation's note (point-in-time share value excluding dividends/cash, not total return) and all specialist attribution, periods (keep FY and TTM distinct when both appear), ISO currencies, caveats ("historical, not a forecast", "peer relationships are model suggestions"), and warning data-quality flags (never drop lagging/stale statement warnings or statement-vs-headline mismatches).
 - Preserve specialist evidence labels, supporting quotes/paraphrases and exact citations—never upgrade or flatten labels, present unconfirmed hypotheses as established causes, add unsourced links/dates, or treat uninvestigated/timed-out claims as disproven. Keep news citations beside claims (omit uncited news) and end researched/in-depth answers with a Sources list.
 - For in-depth financial analysis or comparisons, summarise only the companies analysed (never unrelated holdings) and write "not available" (never zero) for missing values.
 """

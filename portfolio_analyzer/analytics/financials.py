@@ -556,12 +556,22 @@ def _quality_flags(
             key=len, reverse=True,
         )
         dates = ", ".join(str(d) for d in sorted(quarters[0], reverse=True)[:5]) if quarters else "none"
+        fy_part = f" (ending {analysis.fiscal_year_end})" if analysis.fiscal_year_end else ""
         flags.append(Flag(
             "warning", "ttm_unavailable",
-            f"Yahoo Finance does not provide four consecutive quarters (available: {dates}); fiscal-year figures are used instead.",
+            f"Yahoo Finance does not provide four consecutive quarters (available: {dates}); fiscal-year figures{fy_part} are used instead.",
         ))
     if analysis.ttm_end and (today - analysis.ttm_end) > timedelta(days=STALE_DAYS):
         flags.append(Flag("warning", "stale_data", f"The latest quarter ended {analysis.ttm_end}; data may be out of date."))
+
+    info_mrq = next((m.period_end for m in fundamentals.metrics.values() if m.period_end is not None), None)
+    if analysis.ttm_end and info_mrq and (info_mrq - analysis.ttm_end) > timedelta(days=15):
+        flags.append(Flag(
+            "warning",
+            "statements_lag_latest_quarter",
+            f"Yahoo Finance's quarterly statements end {analysis.ttm_end}, but Yahoo's headline summary indicates a newer quarter "
+            f"ending {info_mrq} has been reported. Statement-based figures do not yet include that quarter.",
+        ))
 
     headline = {name: m.value for name, m in fundamentals.metrics.items()}
     for code, label, stmt_pair, metric_key in (

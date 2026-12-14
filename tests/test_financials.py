@@ -95,6 +95,25 @@ class MetricTests(unittest.TestCase):
         )
         self.assertIn("stale_data", {f.code for f in result.flags})
 
+    def test_statements_lagging_headline_most_recent_quarter_are_flagged(self) -> None:
+        from dataclasses import replace
+        base = FakeFundamentals().get_company_fundamentals("AAA")
+        newer_metrics = {
+            name: replace(m, period_end=date(2025, 12, 31)) if m.period_end is not None else m
+            for name, m in base.metrics.items()
+        }
+        lagging = analyze_financials(
+            replace(base, metrics=newer_metrics),
+            FakeStatements().get_company_statements("AAA"),
+            today=date(2026, 1, 15),
+        )
+        flag = next(f for f in lagging.flags if f.code == "statements_lag_latest_quarter")
+        self.assertIn("2025-09-30", flag.message)
+        self.assertIn("2025-12-31", flag.message)
+        # When statement quarter and headline quarter match, the flag does not fire.
+        current = analysis("AAA")
+        self.assertNotIn("statements_lag_latest_quarter", {f.code for f in current.flags})
+
     def test_banks_get_bank_metrics_and_note_unavailable_ones(self) -> None:
         from dataclasses import replace
         bank = replace(FakeFundamentals().get_company_fundamentals("AAA"), sector="Financial Services")

@@ -55,11 +55,51 @@ class TraceRecorder(BasePlugin):
         self._timing = timing
         self._seen_calls: set[tuple[str, str, str]] = set()
         self._all_holdings_fetched: set[tuple[str, str]] = set()
+        self._financial_periods: dict[str, dict[str, Any]] = {}
 
     def begin_turn(self) -> None:
         with self._lock:
             self._seen_calls.clear()
             self._all_holdings_fetched.clear()
+            self._financial_periods.clear()
+
+    def data_freshness_section(self, text: str) -> str:
+        """Surface statement cutoff dates and lag/staleness warnings if the reply omitted them."""
+        with self._lock:
+            entries = list(self._financial_periods.values())
+        if not entries:
+            return ""
+        focused = len(entries) <= 3
+        lines: list[str] = []
+        for item in entries:
+            symbol = item["symbol"]
+            name = item["name"] or symbol
+            ttm = item["ttm_end"]
+            fy = item["fy_end"]
+            lag_msg = item["lag_msg"]
+            ttm_msg = item["ttm_msg"]
+            stale_msg = item["stale_msg"]
+            latest = ttm or fy
+            if lag_msg:
+                dates = [d for d in (latest, item["lag_mrq"]) if d]
+                if not all(d in text for d in dates):
+                    lines.append(f"- {name} ({symbol}): {lag_msg}")
+            elif ttm_msg:
+                if not (fy and fy in text and "four consecutive quarters" in text.lower()):
+                    lines.append(f"- {name} ({symbol}): {ttm_msg}")
+            elif stale_msg:
+                if not latest or latest not in text:
+                    lines.append(f"- {name} ({symbol}): {stale_msg}")
+            elif focused and latest and latest not in text:
+                parts = []
+                if ttm:
+                    parts.append(f"TTM through {ttm}")
+                if fy:
+                    parts.append(f"FY ending {fy}")
+                lines.append(f"- {name} ({symbol}): statement data covers {', '.join(parts)}.")
+        if not lines:
+            return ""
+        return "**Data freshness** (Yahoo Finance statements):\n" + "\n".join(lines)
 
     @staticmethod
     def _all_holdings_key(agent: str, tool_name: str, tool_args: dict[str, Any]) -> tuple[str, str] | None:
@@ -140,6 +180,38 @@ class TraceRecorder(BasePlugin):
         return None
 
     async def after_tool_callback(self, *, tool, tool_args, tool_context, result):
+        if tool.name == "get_financial_analysis" and isinstance(result, dict):
+            companies = result.get("companies") or []
+            if companies:
+                with self._lock:
+                    for company in companies:
+                        if not isinstance(company, dict):
+                            continue
+                        symbol = str(company.get("provider_symbol") or "")
+                        if not symbol:
+                            continue
+                        periods = company.get("periods") or {}
+                        ttm_end = periods.get("trailing_twelve_months_end")
+                        fy_end = periods.get("latest_fiscal_year_end")
+                        ttm_str = None if not ttm_end or str(ttm_end) == "None" else str(ttm_end)
+                        fy_str = None if not fy_end or str(fy_end) == "None" else str(fy_end)
+                        flags = {
+                            f.get("code"): f.get("message", "")
+                            for f in (company.get("data_quality_flags") or [])
+                            if isinstance(f, dict)
+                        }
+                        lag_msg = flags.get("statements_lag_latest_quarter", "")
+                        lag_dates = [tok.rstrip(".") for tok in lag_msg.split() if len(tok.rstrip(".")) == 10 and tok[4:5] == "-"]
+                        self._financial_periods[symbol] = {
+                            "symbol": symbol,
+                            "name": company.get("company_name"),
+                            "ttm_end": ttm_str,
+                            "fy_end": fy_str,
+                            "lag_msg": lag_msg,
+                            "lag_mrq": lag_dates[-1] if len(lag_dates) >= 2 else None,
+                            "ttm_msg": flags.get("ttm_unavailable", ""),
+                            "stale_msg": flags.get("stale_data", ""),
+                        }
         if self._timing:
             self._timing.finish_tool(self._tool_key(tool, tool_context), tool_context.agent_name, tool.name)
         return None
@@ -256,6 +328,9 @@ class PortfolioChat:
                     text = "".join(p.text or "" for p in event.content.parts or [] if not p.thought)
             state = await self.state()
             unverified = st.unverified_links(text, state) if text else []
+            freshness = self._trace.data_freshness_section(text)
+            if freshness:
+                text = f"{text}\n\n{freshness}" if text else freshness
             sources = st.research_section(text, state, researched_before)
             if sources:
                 text = f"{text}\n\n{sources}" if text else sources

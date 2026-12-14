@@ -458,3 +458,102 @@ class SourcePassthroughTests(unittest.IsolatedAsyncioTestCase):
         await chat.ask("Explain AAA's capital expenditure increase")
         second = await chat.ask("What is the volatility of AAA?")
         self.assertNotIn("Evidence check", second.text)
+
+    async def test_data_freshness_section_surfaces_lagging_or_omitted_statement_dates(self) -> None:
+        from types import SimpleNamespace
+        from portfolio_analyzer.app import TraceRecorder
+
+        trace = TraceRecorder()
+        trace.begin_turn()
+        tool = SimpleNamespace(name="get_financial_analysis")
+        ctx = SimpleNamespace(agent_name="financial_analyst", function_call_id="c1")
+        await trace.after_tool_callback(
+            tool=tool,
+            tool_args={"symbols": ["NVDA"], "detail": "detailed"},
+            tool_context=ctx,
+            result={
+                "companies": [
+                    {
+                        "provider_symbol": "NVDA",
+                        "company_name": "NVIDIA Corporation",
+                        "periods": {
+                            "trailing_twelve_months_end": "2026-07-31",
+                            "latest_fiscal_year_end": "2026-01-31",
+                        },
+                        "data_quality_flags": [
+                            {
+                                "severity": "warning",
+                                "code": "statements_lag_latest_quarter",
+                                "message": (
+                                    "Yahoo Finance's quarterly statements end 2026-07-31, but Yahoo's headline "
+                                    "summary indicates a newer quarter ending 2026-10-25 has been reported."
+                                ),
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        note = trace.data_freshness_section("Nvidia is growing strongly with 63.7% TTM net margin.")
+        self.assertIn("Data freshness", note)
+        self.assertIn("2026-07-31", note)
+        self.assertIn("2026-10-25", note)
+        # If the reply already included both dates, no duplicate footer is added.
+        self.assertEqual(trace.data_freshness_section("Statements end 2026-07-31; newer quarter 2026-10-25."), "")
+
+        # Focused up-to-date company: surfaces statement date if omitted from text, silent if present.
+        trace.begin_turn()
+        await trace.after_tool_callback(
+            tool=tool,
+            tool_args={"symbols": ["JPM"], "detail": "detailed"},
+            tool_context=ctx,
+            result={
+                "companies": [
+                    {
+                        "provider_symbol": "JPM",
+                        "company_name": "JPMorgan Chase & Co.",
+                        "periods": {
+                            "trailing_twelve_months_end": "2026-09-30",
+                            "latest_fiscal_year_end": "2025-12-31",
+                        },
+                        "data_quality_flags": [],
+                    }
+                ]
+            },
+        )
+        self.assertIn("TTM through 2026-09-30", trace.data_freshness_section("JPM has strong ROE."))
+        self.assertEqual(trace.data_freshness_section("JPM TTM ending 2026-09-30 has strong ROE."), "")
+
+        # Missing quarter gap (ttm_unavailable): shows available quarters and FY end date.
+        trace.begin_turn()
+        await trace.after_tool_callback(
+            tool=tool,
+            tool_args={"symbols": ["AMZN"], "detail": "summary"},
+            tool_context=ctx,
+            result={
+                "companies": [
+                    {
+                        "provider_symbol": "AMZN",
+                        "company_name": "Amazon.com, Inc.",
+                        "periods": {
+                            "trailing_twelve_months_end": "None",
+                            "latest_fiscal_year_end": "2025-12-31",
+                        },
+                        "data_quality_flags": [
+                            {
+                                "severity": "warning",
+                                "code": "ttm_unavailable",
+                                "message": (
+                                    "Yahoo Finance does not provide four consecutive quarters "
+                                    "(available: 2026-09-30, 2026-03-31, 2025-12-31); "
+                                    "fiscal-year figures (ending 2025-12-31) are used instead."
+                                ),
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        amzn_note = trace.data_freshness_section("AMZN FY FCF dropped to USD 7.7B.")
+        self.assertIn("four consecutive quarters", amzn_note)
+        self.assertIn("2025-12-31", amzn_note)
