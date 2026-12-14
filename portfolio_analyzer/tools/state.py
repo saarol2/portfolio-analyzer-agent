@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Any, Mapping
 
 from ..data.portfolio import Portfolio, PortfolioHolding
+from ..data.research import EVIDENCE_LABELS
 from ..data.snapshot import HoldingKey
 
 CONVERSATION_ID = "conversation_id"
@@ -21,7 +22,6 @@ PROVIDER_SYMBOLS = "provider_symbols"
 BASE_CURRENCY = "base_currency"
 SCENARIOS = "scenarios"
 FINANCIAL_FINDINGS = "financial_findings"
-DETAILED_FINANCIAL_RESULTS = "detailed_financial_results"
 NEWS_FINDINGS = "news_findings"
 RISK_FINDINGS = "risk_findings"
 # URLs that tools actually retrieved, per tool, so answers can be checked for
@@ -29,8 +29,6 @@ RISK_FINDINGS = "risk_findings"
 # each other's list.
 NEWS_SOURCES = "sources_news"
 RESEARCH_SOURCES = "sources_research"
-RESEARCH_PASSAGES = "passages_research"  # url -> verbatim passages retrieved from it, to check quoted figures
-SUMMARY_LOG = "summary_log"  # companies each financial analysis covered, for the summary table
 RESEARCH_LOG = "research_log"  # one entry per research call: topic, label ceilings, supporting sources
 
 
@@ -133,6 +131,22 @@ def holding_ticker(state: Mapping[str, Any], text: str) -> str | None:
     return None
 
 
+def resolve_holding_tickers(
+    state: Mapping[str, Any], symbols: list[str]
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Resolve requested portfolio symbols (or all holdings when empty) into ``(tickers, failed)``."""
+    requested = symbols or list(load_provider_symbols(state).values())
+    tickers: list[str] = []
+    failed: list[dict[str, str]] = []
+    for symbol in requested:
+        ticker = holding_ticker(state, symbol)
+        if ticker is None:
+            failed.append({"symbol": symbol, "message": "Not a holding in this portfolio."})
+        else:
+            tickers.append(ticker)
+    return tickers, failed
+
+
 def describe_portfolio(state: Mapping[str, Any]) -> str:
     """Compact portfolio context injected into every agent's instruction."""
     if not has_portfolio(state):
@@ -158,34 +172,6 @@ def describe_portfolio(state: Mapping[str, Any]) -> str:
 def record_sources(state: Any, key: str, urls: list[str]) -> None:
     """Remember URLs a tool returned (assign a new list so ADK records the change)."""
     state[key] = sorted({*(state.get(key) or []), *urls})
-
-
-def record_passages(state: Any, sources: list[dict[str, Any]]) -> None:
-    """Remember the passages retrieved from each URL so figures later passed to a calculation
-    can be checked against what a source really said (assign a new dict so ADK records it)."""
-    stored = {url: list(texts) for url, texts in (state.get(RESEARCH_PASSAGES) or {}).items()}
-    for source in sources:
-        texts = stored.setdefault(source["url"], [])
-        texts.extend(p["text"] for p in source["passages"] if p["text"] not in texts)
-    state[RESEARCH_PASSAGES] = stored
-
-
-def figure_in_passages(state: Mapping[str, Any], url: str, value: float) -> bool | None:
-    """Does ``value`` (e.g. 15.7) appear as a number in the passages retrieved from ``url``?
-    None when nothing was retrieved from that URL, so the check cannot be made."""
-    key = _normalize_url(url)
-    texts = [t for u, ts in (state.get(RESEARCH_PASSAGES) or {}).items() if _normalize_url(u) == key for t in ts]
-    if not texts:
-        return None
-    number = f"{value:g}"
-    tail = r"0*" if "." in number else r"(?:\.0+)?"
-    pattern = re.compile(rf"(?<![\d.]){re.escape(number)}{tail}(?!\d)")
-    return any(pattern.search(t) for t in texts)
-
-
-def record_summary(state: Any, scope: str, companies: list[dict[str, Any]]) -> None:
-    """Remember which companies an analysis covered (assign a new list so ADK records the change)."""
-    state[SUMMARY_LOG] = [*(state.get(SUMMARY_LOG) or []), {"scope": scope, "companies": companies}]
 
 
 def record_research(state: Any, entry: dict[str, Any]) -> None:
@@ -223,7 +209,7 @@ def research_section(text: str, state: Mapping[str, Any], since: int) -> str:
             groups: dict[str, list[str]] = {}
             for cause, label in entry["causes"].items():
                 groups.setdefault(label, []).append(cause)
-            parts = [f"at most {EVIDENCE_NAMES[label]}: {', '.join(groups[label])}" for label in ("confirmed", "plausible") if label in groups]
+            parts = [f"at most {EVIDENCE_LABELS[label]}: {', '.join(groups[label])}" for label in ("confirmed", "plausible") if label in groups]
             if "unconfirmed" in groups:
                 parts.append(f"no support in the inspected sources (UNVERIFIED HYPOTHESIS): {', '.join(groups['unconfirmed'])}")
             lines.append(f"{head}: " + "; ".join(parts) + ".")
@@ -242,9 +228,6 @@ def research_section(text: str, state: Mapping[str, Any], since: int) -> str:
         "evidence allows, and a mention of a cause is not proof that it explains the change):\n"
         + "\n".join(lines)
     )
-
-
-EVIDENCE_NAMES = {"confirmed": "CONFIRMED", "plausible": "INTERPRETATION", "unconfirmed": "UNVERIFIED HYPOTHESIS"}
 
 
 def _normalize_url(url: str) -> str:

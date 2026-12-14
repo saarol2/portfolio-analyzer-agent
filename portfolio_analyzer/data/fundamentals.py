@@ -7,6 +7,8 @@ from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Callable, Literal, Mapping, Protocol
 
+from . import optional_text as _optional_text
+
 FundamentalMetricName = Literal[
     "market_cap",
     "revenue_ttm",
@@ -212,13 +214,6 @@ class YahooFinanceFundamentalsProvider:
             fetched_at=datetime.now(timezone.utc),
             warnings=tuple(warnings),
         )
-
-
-def _optional_text(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip()
-    return normalized or None
 
 
 def _business_summary(value: object) -> str | None:

@@ -365,18 +365,6 @@ class CapitalSourceTests(unittest.TestCase):
         self.assertEqual({s.url for s in evidence.sources}, {self.SUPPLEMENT, self.PRESS})
         self.assertTrue(all(f["url"].startswith("https://www.sec.gov") for f in evidence.failed))
 
-    def test_the_search_continues_to_the_federal_reserve_before_stopping_for_capital_questions(self) -> None:
-        pages = {self.SUPPLEMENT: Page(self.SUPPLEMENT, "3Q26 Earnings Supplement", self.CET1, None, NOW),
-                 self.PRESS: Page(self.PRESS, "3Q26 Earnings Press Release", "JPMorgan Chase reported a CET1 capital ratio of 13.9% in the quarter. " * 3, None, NOW)}
-        evidence, client = self.run_research([("3Q26 Earnings Supplement", self.SUPPLEMENT), ("3Q26 Earnings Press Release", self.PRESS)], pages)
-        self.assertGreaterEqual(len(client.queries), 6)  # the Federal Reserve queries ran
-        self.assertTrue(any("site:federalreserve.gov" in q for q in client.queries))
-        evidence, client = self.run_research([("3Q26 Earnings Supplement", self.SUPPLEMENT), ("SCB", self.FED), ("3Q26 Earnings Press Release", self.PRESS)],
-                                             {**pages, self.FED: Page(self.FED, "Stress capital buffer requirements", "JPMorgan Chase must hold a CET1 capital ratio above its stress capital buffer requirement for 2026. " * 3, None, NOW)})
-        self.assertEqual(len(client.queries), 3)  # a regulator document was found: enough
-        self.assertIn(self.FED, {s.url for s in evidence.sources})
-        self.assertEqual(next(s for s in evidence.sources if s.url == self.FED).publisher, "Board of Governors of the Federal Reserve System")
-
     def test_a_blocked_sec_filing_is_named_with_the_declaration_hint_and_never_described(self) -> None:
         evidence, _ = self.run_research([("10-Q", self.TENQ)], {})
         problem = inspection_problems(evidence)[0]
@@ -487,47 +475,12 @@ class EvidenceLabelTests(unittest.TestCase):
 # --------------------------------------------------------------------------------------
 # Source URLs through the agent workflow
 
-class RequirementReconciliationTests(unittest.TestCase):
-    url = "https://www.aaa.com/q3-2026-supplement.pdf"
-    text = ("AAA reported a CET1 capital ratio of 13.9% under the Standardized approach at September 30, 2026. "
-            "The stress capital buffer is 2.5%, the G-SIB surcharge is 4.5% and the minimum is 4.5%. "
-            "The total Standardized CET1 requirement is 11.5%. ") * 2
-
-    def assess(self, **overrides):
-        data, *_ = make_data(research_client=FakeResearch([SearchHit("s", self.url)], {self.url: Page(self.url, "AAA Q3 2026 supplement", self.text, None, NOW)}))
-        ctx = context()
-        tools = make_financial_tools(data)
-        asyncio.run(tool(tools, "research_financial_development")("AAA", "CET1 capital requirements", ["CET1 ratio"], ctx, "Q3 2026"))
-        args = dict(symbol="AAA", cet1_ratio_percent=13.9, cet1_period="Q3 2026 (30 Sep 2026)", cet1_source_url=self.url,
-                    minimum_cet1_percent=4.5, requirement_period="Q3 2026", requirement_source_url=self.url, tool_context=ctx,
-                    stress_capital_buffer_percent=2.5, gsib_surcharge_percent=4.5, countercyclical_buffer_percent=0.0, approach="Standardized")
-        return tool(tools, "assess_bank_capital")(**{**args, **overrides})
-
-    def test_components_that_add_up_to_the_stated_total_are_reconciled(self) -> None:
-        result = self.assess(reported_total_requirement_percent=11.5)
-        self.assertTrue(result["reconciliation_with_stated_total"]["reconciles"])
-        self.assertTrue(result["reconciliation_with_stated_total"]["stated_total_found_in_retrieved_passage"])
-        self.assertEqual(result["capital_buffer_percentage_points"], 2.4)
-        self.assertEqual(result["warnings"], [])
-
-    def test_components_that_do_not_match_the_stated_total_leave_the_calculation_unverified(self) -> None:
-        result = self.assess(reported_total_requirement_percent=11.5, gsib_surcharge_percent=4.0)
-        self.assertFalse(result["reconciliation_with_stated_total"]["reconciles"])
-        self.assertTrue(any("NOT verified" in w for w in result["warnings"]))
-
-    def test_a_stated_total_that_no_passage_contains_is_flagged(self) -> None:
-        result = self.assess(reported_total_requirement_percent=10.5, gsib_surcharge_percent=3.5)
-        self.assertTrue(result["reconciliation_with_stated_total"]["reconciles"])
-        self.assertFalse(result["reconciliation_with_stated_total"]["stated_total_found_in_retrieved_passage"])
-        self.assertTrue(any("stated total requirement could not be found" in w for w in result["warnings"]))
-
-
 class InstructionTests(unittest.TestCase):
     def test_the_financial_instruction_defines_what_counts_as_inspected_and_how_to_label(self) -> None:
         from portfolio_analyzer.agents import financial
         text = " ".join(financial.INSTRUCTION.split())
         for phrase in ("only documents in `sources` were opened and read", "official_sources_not_inspected", "fact_support",
-                       "Management's explanation", "INTERPRETATION unless the document draws it", "reported_total_requirement_percent",
+                       "Management's explanation", "INTERPRETATION unless the document draws it",
                        "CONFIRMED, INTERPRETATION, or UNVERIFIED HYPOTHESIS"):
             self.assertIn(phrase, text)
 

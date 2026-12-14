@@ -62,20 +62,18 @@ def model_failure_fallback(
     """
     name = getattr(callback_context, "agent_name", "agent")
     state = getattr(callback_context, "state", None) or {}
-    saved_parts: list[str] = []
-    if state.get(st.DETAILED_FINANCIAL_RESULTS) or state.get(st.SUMMARY_LOG):
-        saved_parts.append("financial tool figures were already retrieved and will be appended in the summary table")
     if state.get(st.RESEARCH_LOG):
-        saved_parts.append("research evidence was already retrieved and will appear in the Evidence check")
-    recovery = (
-        " [MODEL_FAILURE_RECOVERY: " + "; ".join(saved_parts) + ". "
-        "Do NOT call refresh_market_data and do NOT restart the full analysis or repeat completed research; "
-        "present what is available and note that this specialist's narrative timed out/failed.]"
-        if saved_parts
-        else " No analysis from this specialist is available. "
-             "(This is a model error/timeout, NOT a market-data error: do NOT call refresh_market_data "
-             "or restart completed research.)"
-    )
+        recovery = (
+            " [MODEL_FAILURE_RECOVERY: research evidence was already retrieved and will appear in the Evidence check. "
+            "Do NOT call refresh_market_data and do NOT restart the full analysis or repeat completed research; "
+            "present what is available and note that this specialist's narrative timed out/failed.]"
+        )
+    else:
+        recovery = (
+            " No analysis from this specialist is available. "
+            "(This is a model error/timeout, NOT a market-data error: do NOT call refresh_market_data "
+            "or restart completed research.)"
+        )
     return LlmResponse(
         content=types.Content(
             role="model",

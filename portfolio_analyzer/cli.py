@@ -49,7 +49,16 @@ def show_answer(console: Console, text: str) -> None:
 def format_trace(result: TurnResult) -> str:
     lines = ["  [trace]"]
     for call in result.calls:
-        lines.append(f"    {call.agent} -> {call.tool}")
+        parts = []
+        for k, v in call.args.items():
+            if k == "request":
+                continue
+            rendered = repr(v)
+            if len(rendered) > 50:
+                rendered = rendered[:47] + "..."
+            parts.append(f"{k}={rendered}")
+        suffix = f"({', '.join(parts)})" if parts else ""
+        lines.append(f"    {call.agent} -> {call.tool}{suffix}")
     return "\n".join(lines)
 
 

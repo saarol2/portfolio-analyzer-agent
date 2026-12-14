@@ -1,6 +1,5 @@
 """Tools owned by the Risk Analyst: deterministic portfolio and scenario risk."""
 
-from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from typing import Callable
 
@@ -12,6 +11,7 @@ from ..analytics.metrics import (
     PortfolioValuation,
     calculate_analysis,
 )
+from ..data import map_bounded
 from ..data.fundamentals import FundamentalsError
 from ..data.service import AnalysisDataUnavailable, MarketDataService
 from . import state as st
@@ -227,15 +227,9 @@ def make_risk_tools(data: MarketDataService) -> list[Callable]:
             )
             return key, sector, gap
 
-        if len(holdings_list) <= 1:
-            sector_results = [fetch_sector(h) for h in holdings_list]
-        else:
-            with ThreadPoolExecutor(max_workers=min(4, len(holdings_list))) as pool:
-                sector_results = list(pool.map(fetch_sector, holdings_list))
-
         sectors: dict[tuple[str, str], str] = {}
         gaps: list[str] = []
-        for key, sector, gap in sector_results:
+        for key, sector, gap in map_bounded(fetch_sector, holdings_list):
             sectors[key] = sector
             if gap is not None:
                 gaps.append(gap)

@@ -292,7 +292,7 @@ class ScriptedLlm(BaseLlm):
             if "competitor" in text or "compare" in text:
                 peers = [{"ticker": "PEER", "name": "PEER Inc", "relationship": "direct", "rationale": "Same software products."}]
                 return [("compare_companies", {"subject": "AAA", "peers": peers})]
-            return [("get_company_fundamentals", {"symbols": []})]
+            return [("get_financial_analysis", {"symbols": [], "detail": "summary"})]
         if role == "News Analyst":
             return [("get_company_news", {"symbols": []})]
         return []

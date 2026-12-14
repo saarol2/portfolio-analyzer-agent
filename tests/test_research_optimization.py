@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from portfolio_analyzer.agents import common, financial, manager
-from portfolio_analyzer.app import _detailed_company_summaries
 from portfolio_analyzer.data import research
 from portfolio_analyzer.data.research import (
     Page,
@@ -448,7 +447,6 @@ class RecoveryAccuracyAndTimingTests(unittest.TestCase):
         callback_ctx = SimpleNamespace(
             agent_name="financial_analyst",
             state={
-                st.DETAILED_FINANCIAL_RESULTS: {"companies": [{"provider_symbol": "AMZN", "company_name": "Amazon.com, Inc."}]},
                 st.RESEARCH_LOG: [{"company": "Amazon.com, Inc.", "symbol": "AMZN", "topic": "capex"}],
             },
         )
@@ -463,45 +461,16 @@ class RecoveryAccuracyAndTimingTests(unittest.TestCase):
     def test_manager_and_financial_instructions_guard_against_contradiction_and_restarts(self) -> None:
         self.assertIn("MODEL_FAILURE_RECOVERY", manager.INSTRUCTION)
         self.assertIn("NEVER call refresh_market_data", manager.INSTRUCTION)
-        self.assertIn("general investment mentions", manager.INSTRUCTION)
-        self.assertIn("AI investment race", manager.INSTRUCTION)
+        self.assertIn("never upgrade or flatten labels", manager.INSTRUCTION)
+        self.assertIn("unconfirmed hypotheses", manager.INSTRUCTION)
         self.assertIn("FY", manager.INSTRUCTION)
         self.assertIn("TTM", manager.INSTRUCTION)
 
         self.assertIn("at most three DISTINCT topics", financial.INSTRUCTION)
         self.assertIn("budget_exhausted", financial.INSTRUCTION)
         self.assertIn("partial_timeout", financial.INSTRUCTION)
-        self.assertIn("never classify uninvestigated or timed-out claims as disproven", financial.INSTRUCTION)
+        self.assertIn("classify uninvestigated/timed-out claims as disproven", financial.INSTRUCTION)
         self.assertIn("both FY and TTM", financial.INSTRUCTION)
-
-    def test_detailed_company_summaries_shows_both_ttm_and_fy_fcf_when_they_differ(self) -> None:
-        state = {
-            st.DETAILED_FINANCIAL_RESULTS: {
-                "companies": [
-                    {
-                        "provider_symbol": "NOVO-B.CO",
-                        "company_name": "Novo Nordisk A/S",
-                        "periods": {
-                            "latest_fiscal_year_end": "2025-12-31",
-                            "trailing_twelve_months_end": "2026-03-31",
-                        },
-                        "figures": {
-                            "growth": [
-                                {"name": "revenue_growth_yoy", "display": "+25.0%", "basis": "FY 2025"},
-                            ],
-                            "cash_flow": [
-                                {"name": "free_cash_flow_ttm", "display": "DKK 45.0B", "basis": "TTM to 2026-03-31"},
-                                {"name": "free_cash_flow_fy", "display": "DKK 29.0B", "basis": "FY 2025"},
-                            ],
-                        },
-                    }
-                ]
-            }
-        }
-        table = _detailed_company_summaries(state)
-        self.assertIn("DKK 45.0B (TTM to 2026-03-31)", table)
-        self.assertIn("DKK 29.0B (FY 2025)", table)
-        self.assertIn("TTM = trailing four quarters and FY = latest fiscal year cover different 12-month windows", table)
 
     def test_research_timing_instrumentation_records_detailed_breakdown(self) -> None:
         url = "https://www.sec.gov/Archives/edgar/data/1/aaa-10-k-2025.htm"

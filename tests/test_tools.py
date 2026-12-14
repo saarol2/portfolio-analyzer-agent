@@ -9,7 +9,7 @@ from portfolio_analyzer.data.symbols import resolve_yahoo_symbols
 from portfolio_analyzer.tools import state as st
 from portfolio_analyzer.data.fundamentals import FundamentalMetric
 from portfolio_analyzer.data.market_data import MarketDataUnavailable
-from portfolio_analyzer.tools.financial_tools import describe_basis, make_financial_tools
+from portfolio_analyzer.tools.financial_tools import make_financial_tools
 from portfolio_analyzer.tools.manager_tools import apply_changes, make_manager_tools
 from portfolio_analyzer.tools.news_tools import make_news_tools
 from portfolio_analyzer.tools.risk_tools import make_risk_tools, scenario_notes
@@ -267,50 +267,21 @@ class ScenarioNotesTests(unittest.TestCase):
         self.assertIn("not predictions", scenario_notes(self.report(1, -1, 0.1), self.report(1, -1, 0.1))[0])
 
 
-class DescribeBasisTests(unittest.TestCase):
-    @staticmethod
-    def metric(period, end=None):
-        return FundamentalMetric("trailing_pe", None, "ratio", None, period, end, "f")
-
-    def test_names_the_period_each_metric_represents(self) -> None:
-        end = date(2025, 9, 30)
-        self.assertEqual(describe_basis(self.metric("trailing_12_months", end)), "trailing 12 months ending 2025-09-30")
-        self.assertEqual(describe_basis(self.metric("most_recent_quarter", end)), "balance as of quarter ending 2025-09-30")
-        self.assertIn("forward", describe_basis(self.metric("forward")))
-        self.assertIn("current", describe_basis(self.metric("current")))
-
-    def test_does_not_invent_a_missing_end_date(self) -> None:
-        self.assertIn("end date not provided", describe_basis(self.metric("trailing_12_months")))
-
-
 class FinancialToolTests(unittest.TestCase):
-    def fundamentals(self, symbols, ctx=None):
+    def analyze(self, symbols, detail="summary", ctx=None):
         data, *_ = make_data()
-        return tool(make_financial_tools(data), "get_company_fundamentals")(symbols, ctx or context())
+        return tool(make_financial_tools(data), "get_financial_analysis")(symbols, detail, ctx or context())
 
     def compare(self, subject, peers, data=None):
         data = data or make_data()[0]
         return tool(make_financial_tools(data), "compare_companies")(subject, peers, context())
 
     def test_empty_symbol_list_means_all_holdings(self) -> None:
-        result = self.fundamentals([])
+        result = self.analyze([])
         self.assertEqual({c["provider_symbol"] for c in result["companies"]}, {"AAA", "BBB.ST", "CCC.HE"})
 
-    def test_dates_periods_and_source_are_preserved_without_fabrication(self) -> None:
-        company = self.fundamentals(["AAA"])["companies"][0]
-
-        self.assertEqual(company["source"], "fake")
-        self.assertEqual(company["retrieved_at"], NOW.isoformat())
-        self.assertIsNone(company["report_publication_date"])
-        self.assertIn("Not provided", company["report_publication_date_note"])
-        metrics = {m["name"]: m for m in company["metrics"]}
-        self.assertEqual(metrics["net_income_ttm"]["basis"], "trailing 12 months ending 2025-09-30")
-        self.assertEqual(metrics["net_income_ttm"]["period_end"], "2025-09-30")
-        self.assertIn("end date not provided", metrics["trailing_pe"]["basis"])
-        self.assertIsNone(metrics["trailing_pe"]["period_end"])
-
     def test_only_portfolio_holdings_can_be_analysed(self) -> None:
-        result = self.fundamentals(["AAA", "PEER"])
+        result = self.analyze(["AAA", "PEER"])
         self.assertEqual([c["provider_symbol"] for c in result["companies"]], ["AAA"])
         self.assertEqual(result["failed"][0]["symbol"], "PEER")
         self.assertIn("Not a holding", result["failed"][0]["message"])
@@ -318,7 +289,7 @@ class FinancialToolTests(unittest.TestCase):
     def test_unavailable_holding_is_reported_while_others_return(self) -> None:
         data, _, fundamentals, _ = make_data()
         fundamentals.unavailable.add("BBB.ST")
-        result = tool(make_financial_tools(data), "get_company_fundamentals")([], context())
+        result = tool(make_financial_tools(data), "get_financial_analysis")([], "summary", context())
         self.assertEqual(result["status"], "ok")
         self.assertEqual([f["symbol"] for f in result["failed"]], ["BBB.ST"])
 

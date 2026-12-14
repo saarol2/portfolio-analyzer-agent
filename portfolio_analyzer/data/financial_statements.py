@@ -5,7 +5,6 @@ date to a value in the company's financial currency (the provider reports the
 currency separately, see ``CompanyFundamentals.financial_currency``).
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Mapping, Protocol
@@ -14,6 +13,7 @@ import time
 import pandas as pd
 
 from ..timing import TimingCollector
+from . import map_bounded
 from .fundamentals import FundamentalsError
 
 Series = Mapping[date, float]
@@ -34,13 +34,8 @@ STATEMENT_ROWS = frozenset(
         "Tangible Book Value", "Total Assets", "Gross Profit", "Total Unusual Items",
         "Selling General And Administration", "Research And Development",
         "Depreciation And Amortization",
-        # Lines below pretax income: they separate consolidated profit from profit attributable
-        # to the parent's shareholders, and show discontinued operations on their own.
-        "Net Income Including Noncontrolling Interests", "Minority Interests",
-        "Net Income Discontinuous Operations", "Net Income Continuous Operations",
-        "Net Income From Continuing Operation Net Minority Interest", "Preferred Stock Dividends",
-        "Special Income Charges", "Restructuring And Mergern Acquisition", "Impairment Of Capital Assets",
-        "Write Off",
+        "Net Income Including Noncontrolling Interests",
+        "Net Income Discontinuous Operations",
     }
 )
 
@@ -136,11 +131,7 @@ class YahooFinanceStatementsProvider:
                 return kind, name, frame, None
             return kind, name, None, f"Yahoo Finance returned no {name} for {symbol}."
 
-        if self._max_workers == 1:
-            fetched = [fetch_one(item) for item in tasks]
-        else:
-            with ThreadPoolExecutor(max_workers=min(self._max_workers, len(tasks))) as pool:
-                fetched = list(pool.map(fetch_one, tasks))
+        fetched = map_bounded(fetch_one, tasks, max_workers=self._max_workers)
 
         warnings: list[str] = []
         groups: dict[str, list[pd.DataFrame]] = {"annual": [], "quarterly": []}

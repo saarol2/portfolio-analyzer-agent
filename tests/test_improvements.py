@@ -105,20 +105,12 @@ class AlphabetCapexTests(unittest.TestCase):
         for development in self.result.developments:
             self.assertFalse("TTM" in development.summary and "fiscal year" in development.summary, development.code)
 
-    def test_cash_flow_context_explains_fcf_capex_and_the_non_operating_distortion(self) -> None:
-        context_ = self.result.cash_flow_context
-        self.assertIn("operating cash flow minus capital expenditure", context_["definition"])
-        self.assertEqual(context_["capex_share_of_operating_cash_flow"], "88%")
-        notes = " ".join(context_["interpretation_notes"])
-        self.assertIn("directly", notes)
-        self.assertIn("does not by itself show that earnings are being reinvested", notes)
-        self.assertIn("not evidence that CapEx caused the revenue growth", notes)
-        self.assertIn("hypotheses", notes)
-        self.assertIn("non_operating_income", context_)
-        reported = float(context_["fcf_conversion_reported_net_income"].rstrip("x"))
-        adjusted = float(context_["fcf_conversion_excluding_non_operating_approx"].rstrip("x"))
+    def test_non_operating_income_reports_adjusted_fcf_conversion(self) -> None:
+        non_op = self.result.non_operating
+        self.assertIsNotNone(non_op)
+        reported = figures(self.result)["fcf_conversion_ttm"].value
+        adjusted = float(non_op["fcf_conversion_excluding_non_operating_approx"].rstrip("x"))
         self.assertGreater(adjusted, reported)  # the gains depress reported conversion
-        self.assertIn("approximations", notes)
 
     def test_optional_growth_figures_are_not_listed_as_unavailable(self) -> None:
         # one fiscal year of annual data and no prior-year TTM: growth cannot be computed
@@ -190,12 +182,12 @@ class ProfitBridgeTests(unittest.TestCase):
         ratios = analyse(statements(prior, current)).profit_bridge["comparisons"][0]["cost_ratios_to_revenue"]
         self.assertEqual(ratios, [{"item": "selling_general_administration_to_revenue", "current": "26.0%", "prior": "20.0%"}])
 
-    def test_novo_style_detailed_output_carries_bridge_cash_flow_context_and_period_notes(self) -> None:
+    def test_novo_style_detailed_output_carries_bridge_history_and_period_notes(self) -> None:
         data, *_ = make_data(statements_provider=FakeStatements())
         result = tool(make_financial_tools(data), "get_financial_analysis")(["AAA"], "detailed", context())
         company = result["companies"][0]
         self.assertIsNotNone(company["profit_bridge"])
-        self.assertIsNotNone(company["cash_flow_context"])
+        self.assertIsNotNone(company["history_table"])
         self.assertTrue(company["period_comparability_notes"])
         self.assertIn("not a growth rate", " ".join(company["period_comparability_notes"]))
         summary = tool(make_financial_tools(data), "get_financial_analysis")(["AAA"], "summary", context())["companies"][0]
@@ -306,16 +298,6 @@ class CompetitorComparisonTests(unittest.TestCase):
         self.assertIn("do NOT need to be portfolio holdings", text)
         self.assertIn("never claim the companies cannot be analysed because they are not holdings", text)
 
-    def test_the_summary_table_for_a_comparison_lists_only_the_compared_companies(self) -> None:
-        data, *_ = make_data()
-        ctx = context()
-        tool(make_financial_tools(data), "compare_companies")("BBB", [self.peer("RIVAL.ST")], ctx)
-        from portfolio_analyzer.app import _detailed_company_summaries
-        table = _detailed_company_summaries(ctx.state)
-        symbols = [l.split("|")[1].strip().split(" ")[0] for l in table.splitlines() if l.startswith("| ") and not l.startswith("| Company")]
-        self.assertEqual(symbols, ["BBB.ST", "RIVAL.ST"])
-        self.assertIn("(comparison company)", table)
-
 
 # --------------------------------------------------------------------------------------
 # 6. JPMorgan CET1 and regulatory requirements
@@ -330,72 +312,23 @@ BANK_PAGE = (
 class BankCapitalTests(unittest.TestCase):
     url = "https://www.aaa.com/investors/q3-financial-supplement"
 
-    def retrieved(self):
+    def test_cet1_text_is_retrieved_from_an_official_source_and_cited(self) -> None:
         page = Page(self.url, "AAA Q3 financial supplement", BANK_PAGE, date(2025, 10, 14), NOW)
         data, *_ = make_data(research_client=FakeResearch([SearchHit("supplement", self.url)], {self.url: page}))
-        ctx = context()
         tools = make_financial_tools(data)
         research = asyncio.run(tool(tools, "research_financial_development")(
             "AAA", "CET1 ratio and regulatory capital requirements",
-            ["CET1 ratio", "stress capital buffer", "G-SIB surcharge"], ctx, "Q3 2025"))
-        return tools, ctx, research
-
-    def assess(self, tools, ctx, **overrides):
-        args = dict(symbol="AAA", cet1_ratio_percent=15.7, cet1_period="Q3 2025", cet1_source_url=self.url,
-                    minimum_cet1_percent=4.5, requirement_period="Q3 2025", requirement_source_url=self.url,
-                    tool_context=ctx, stress_capital_buffer_percent=3.3, gsib_surcharge_percent=4.5,
-                    countercyclical_buffer_percent=0.0, approach="Standardized")
-        args.update(overrides)
-        return tool(tools, "assess_bank_capital")(**args)
-
-    def test_cet1_text_is_retrieved_from_an_official_source_and_cited(self) -> None:
-        _, _, research = self.retrieved()
+            ["CET1 ratio", "stress capital buffer", "G-SIB surcharge"], context(), "Q3 2025"))
         self.assertEqual(research["status"], "ok")
         passages = " ".join(p["text"] for s in research["sources"] for p in s["passages"])
         self.assertIn("15.7%", passages)
         self.assertIn("stress capital buffer of 3.3%", passages)
 
-    def test_buffer_is_computed_in_python_from_the_requirement_components(self) -> None:
-        tools, ctx, _ = self.retrieved()
-        result = self.assess(tools, ctx)
-        self.assertEqual(result["total_requirement_percent"], 12.3)
-        self.assertEqual(result["capital_buffer_percentage_points"], 3.4)
-        self.assertEqual(result["buffer_over_minimum_only_percentage_points"], 11.2)
-        self.assertTrue(result["meets_requirement"])
-        self.assertTrue(result["requirement_complete"])
-        self.assertTrue(result["sources"]["cet1"]["retrieved_by_research"])
-        self.assertEqual(result["warnings"], [])
-
-    def test_missing_components_make_the_buffer_an_upper_bound_and_are_named(self) -> None:
-        tools, ctx, _ = self.retrieved()
-        result = self.assess(tools, ctx, gsib_surcharge_percent=None)
-        self.assertFalse(result["requirement_complete"])
-        self.assertIsNone(result["requirement_components_percent"]["gsib_surcharge"])
-        self.assertTrue(any("gsib_surcharge" in w and "upper bound" in w for w in result["warnings"]))
-
-    def test_an_unstated_countercyclical_buffer_is_missing_not_zero(self) -> None:
-        tools, ctx, _ = self.retrieved()
-        result = self.assess(tools, ctx, countercyclical_buffer_percent=None)
-        self.assertFalse(result["requirement_complete"])
-        self.assertTrue(any("countercyclical_buffer" in w for w in result["warnings"]))
-
-    def test_unretrieved_source_urls_are_not_presented_as_confirmed(self) -> None:
-        tools, ctx, _ = self.retrieved()
-        result = self.assess(tools, ctx, cet1_source_url="https://made-up.example/cet1")
-        self.assertFalse(result["sources"]["cet1"]["retrieved_by_research"])
-        self.assertTrue(any("not retrieved" in w for w in result["warnings"]))
-
-    def test_implausible_numbers_and_non_holdings_are_rejected(self) -> None:
-        tools, ctx, _ = self.retrieved()
-        self.assertEqual(self.assess(tools, ctx, cet1_ratio_percent=157)["status"], "error")
-        self.assertEqual(self.assess(tools, ctx, symbol="PEER")["status"], "error")
-
     def test_instructions_forbid_silent_substitution_and_require_sources(self) -> None:
         text = " ".join(financial.INSTRUCTION.split())
-        self.assertIn("assess_bank_capital", text)
-        self.assertIn("Never silently substitute generic metrics", text)
-        self.assertIn("G-SIB surcharge", text)
-        self.assertIn("say exactly what is missing", text)
+        self.assertIn("never silently substitute generic metrics", text)
+        self.assertIn("research_financial_development", text)
+        self.assertIn("never fill missing requirements from memory", text)
 
 
 # --------------------------------------------------------------------------------------
@@ -462,30 +395,27 @@ class GeneralNewsTests(unittest.TestCase):
 
 
 class NewsMaterialityTests(unittest.TestCase):
-    def test_analyst_commentary_and_stock_picking_are_low_materiality_opinion(self) -> None:
+    def test_analyst_commentary_and_stock_picking_are_low_priority_opinion(self) -> None:
         for title in ("Analyst raises price target on Acme", "3 top stocks to buy now", "Acme upgraded to overweight"):
             with self.subTest(title):
                 hint = classify_article(title, None)
-                self.assertEqual(hint["evidence_type_hint"], "analyst_opinion")
-                self.assertEqual(hint["materiality_hint"], "low")
+                self.assertEqual(hint["category"], "analyst_opinion")
+                self.assertTrue(hint["low_priority"])
 
-    def test_speculation_is_distinguished_from_confirmed_events(self) -> None:
-        self.assertEqual(classify_article("Acme reportedly in talks to acquire rival", None)["evidence_type_hint"], "speculative")
+    def test_speculation_is_distinguished_from_reported_news(self) -> None:
+        spec = classify_article("Acme reportedly in talks to acquire rival", None)
+        self.assertEqual(spec["category"], "speculative")
+        self.assertFalse(spec["low_priority"])
         confirmed = classify_article("Acme announces acquisition of rival", None)
-        self.assertEqual(confirmed["evidence_type_hint"], "reported")
-        self.assertEqual(confirmed["materiality_hint"], "likely_material")
-        self.assertEqual(classify_article("Acme cuts full-year guidance after weak quarter", None)["topic_hint"], "earnings or guidance")
-
-    def test_items_without_business_keywords_are_low_materiality(self) -> None:
-        self.assertEqual(classify_article("Acme logo redesigned", None)["materiality_hint"], "low")
+        self.assertEqual(confirmed["category"], "news")
+        self.assertFalse(confirmed["low_priority"])
 
     def test_articles_carry_the_assessment_and_only_retrieved_links_are_verified(self) -> None:
         data, *_ = make_data()
         ctx = context()
         result = tool(make_news_tools(data), "get_company_news")(["AAA"], ctx)
         article = result["companies"][0]["articles"][0]
-        self.assertIn("materiality_hint", article["assessment"])
-        self.assertIn("Keyword heuristic only", article["assessment"]["note"])
+        self.assertEqual(article["assessment"], {"category": "news", "low_priority": False})
         text = f"{article['citation']} and [invented](https://news.example/AAA/a99)"
         self.assertEqual(st.unverified_links(text, ctx.state), ["https://news.example/AAA/a99"])
 
@@ -745,34 +675,14 @@ class ManagerBehaviourTests(unittest.IsolatedAsyncioTestCase):
         text = " ".join(manager.INSTRUCTION.split())
         self.assertIn("Each new session starts fresh", text)
 
-    async def test_new_conversation_has_no_scenarios_or_summary_log(self) -> None:
+    async def test_new_conversation_starts_with_clean_state(self) -> None:
         chat = await self.chat()
         await chat.ask("halve my AAA position")
         self.assertTrue((await chat.state())[st.SCENARIOS])
         await chat.start(Path(self.dir.name) / "p.csv")
         state = await chat.state()
         self.assertEqual(state[st.SCENARIOS], {})
-        self.assertFalse(state.get(st.SUMMARY_LOG))
-
-    async def test_in_depth_single_company_turn_appends_a_table_with_only_that_company(self) -> None:
-        chat = await self.chat()
-        result = await chat.ask("Tell me about AAA in-depth")
-        self.assertIn("## Detailed Company Summaries", result.text)
-        rows = [l for l in result.text.splitlines() if l.startswith("| ") and not l.startswith("| Company")]
-        self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0].startswith("| AAA"))
-        self.assertNotIn("N/A", result.text)
-
-    async def test_a_comparison_turn_shows_the_compared_companies_only(self) -> None:
-        chat = await self.chat()
-        result = await chat.ask("Compare AAA with its competitors")
-        rows = [l.split("|")[1].strip().split(" ")[0] for l in result.text.splitlines()
-                if l.startswith("| ") and not l.startswith("| Company")]
-        self.assertEqual(rows, ["AAA", "PEER"])
-
-    async def test_a_non_financial_turn_has_no_summary_table(self) -> None:
-        chat = await self.chat()
-        self.assertNotIn("Detailed Company Summaries", (await chat.ask("What is the portfolio volatility risk?")).text)
+        self.assertFalse(state.get(st.RESEARCH_LOG))
 
 
 # --------------------------------------------------------------------------------------

@@ -15,6 +15,13 @@ ACTIONS = ("set_quantity", "change_percent", "remove")
 PRICE_ACTION = "price_change_percent"
 
 
+def _parse_change_decimal(change: dict[str, str], name: str) -> Decimal:
+    try:
+        return Decimal(str(change.get("value", "")).strip())
+    except InvalidOperation:
+        raise ValueError(f"Invalid value {change.get('value')!r} for {name}.")
+
+
 def apply_changes(
     portfolio: Portfolio, changes: list[dict[str, str]]
 ) -> Portfolio:
@@ -40,10 +47,7 @@ def apply_changes(
         if action == "remove":
             del updated[symbol]
             continue
-        try:
-            value = Decimal(str(change.get("value", "")).strip())
-        except InvalidOperation:
-            raise ValueError(f"Invalid value {change.get('value')!r} for {name}.")
+        value = _parse_change_decimal(change, name)
         current = holdings[symbol]
         quantity = (
             value
@@ -71,11 +75,7 @@ def apply_scenario(
     changes: list[dict[str, str]],
     base_price_changes: dict[str, Decimal] | None = None,
 ) -> tuple[Portfolio, dict[str, Decimal]]:
-    """Apply quantity changes and assumed price moves to ``portfolio`` (a scenario or the real
-    portfolio) and return the new portfolio plus the price moves in effect.
-
-    Price moves are instantaneous percentages applied to the latest close; a new move for a stock
-    replaces its earlier one. Everything not mentioned in ``changes`` is retained."""
+    """Apply quantity changes and assumed price moves to ``portfolio`` and return ``(portfolio, price_moves)``."""
     price_changes = [c for c in changes if c.get("action", "").strip() == PRICE_ACTION]
     quantity_changes = [c for c in changes if c.get("action", "").strip() != PRICE_ACTION]
     result = apply_changes(portfolio, quantity_changes) if quantity_changes else portfolio
@@ -93,10 +93,7 @@ def apply_scenario(
         if key in seen:
             raise ValueError(f"{name} has more than one price change.")
         seen.add(key)
-        try:
-            value = Decimal(str(change.get("value", "")).strip())
-        except InvalidOperation:
-            raise ValueError(f"Invalid value {change.get('value')!r} for {name}.")
+        value = _parse_change_decimal(change, name)
         if not value.is_finite() or value <= Decimal(-100):
             raise ValueError(f"A price change of {value}% for {name} is not possible (must be above -100).")
         shocks[names[key]] = value

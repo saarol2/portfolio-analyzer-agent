@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Mapping, Protocol
 
+from . import optional_text as _optional_text
+
 
 @dataclass(frozen=True)
 class NewsArticle:
@@ -266,13 +268,6 @@ def _related_symbols(
         if symbol is not None and symbol not in symbols:
             symbols.append(symbol)
     return tuple(symbols)
-
-
-def _optional_text(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip()
-    return normalized or None
 
 
 def _parse_published_at(value: object) -> datetime | None:

@@ -67,8 +67,8 @@ with its competitors?", "What if I halved my Amazon position?", or a general que
 ```
 portfolio_manager (LlmAgent, talks to the user)
  ├─ tools: get_portfolio_valuation, get_portfolio_overview, create_scenario, refresh_market_data
- ├─ AgentTool → financial_analyst : get_company_fundamentals, get_financial_analysis, compare_companies,
- │                                  research_financial_development, assess_bank_capital
+ ├─ AgentTool → financial_analyst : get_financial_analysis, compare_companies,
+ │                                  research_financial_development
  ├─ AgentTool → news_analyst      : get_company_news, search_company_news (non-holdings, on request),
  │                                  research_company_development (official-source check, any company)
  ├─ AgentTool → risk_analyst      : get_portfolio_risk, compare_scenario_risk
@@ -215,12 +215,11 @@ Dependencies point one way: `data` ← `analytics` ← `tools` ← `agents` ← 
 - Financial data is Yahoo's: statements can be missing, restated, or inconsistent with headline
   figures (flagged, not corrected). Yahoo has no previous-year TTM when it returns fewer than eight
   quarters (growth then falls back to fiscal year vs prior fiscal year, never FY vs TTM), and no CET1 or
-  net interest margin: CET1 is researched from the bank's own disclosures and compared with its
-  requirement by `assess_bank_capital` (which checks each figure against the retrieved passages and does
-  not add the conservation buffer to the stress capital buffer under the US Standardized approach).
+  net interest margin (bank regulatory capital must be researched from the bank's own disclosures).
 - The profit bridge splits non-controlling interests and discontinued operations only when Yahoo
-  reports those lines; otherwise that amount is labelled unidentified and the annual report must be read.
-- News ranking is a keyword heuristic (materiality score, impact channels, implication hint), not a judgement.
+  reports those lines; otherwise the residual below tax is labelled `other_below_tax` and the annual
+  report must be checked.
+- News pre-sorting uses a lightweight keyword filter to tag analyst opinion, routine announcements and speculation; materiality and implications are judged by the News Analyst.
 - Research depends on free web search, which is intermittent and slow (20-60 s per query; a research call
   takes 1-3 minutes). Documents are opened and read in full (PDFs up to 450 pages / 120 s, keeping page numbers);
   report links on official investor-relations index pages are followed. Script-rendered pages (e.g. abc.xyz) have

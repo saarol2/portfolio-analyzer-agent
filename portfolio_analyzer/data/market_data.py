@@ -10,6 +10,7 @@ from typing import Callable, Mapping, Protocol
 import pandas as pd
 
 from ..timing import TimingCollector
+from . import normalize_currency_code as _normalize_currency_code
 
 
 @dataclass(frozen=True)
@@ -319,19 +320,17 @@ class YahooFinanceProvider:
         )
 
 
-def current_fx_rates_to_base(
-    histories: Mapping[str, FXRateHistory],
-    *,
-    base_currency: str,
-) -> dict[str, Decimal]:
-    """Convert FX histories into rates accepted by portfolio valuation."""
+def _validated_fx_histories(
+    histories: Mapping[str, FXRateHistory], *, base_currency: str
+) -> tuple[str, list[tuple[str, FXRateHistory]]]:
     base = _normalize_currency_code(base_currency)
-    rates = {base: Decimal("1")}
+    seen: set[str] = set()
+    validated: list[tuple[str, FXRateHistory]] = []
     for currency, history in histories.items():
         source = _normalize_currency_code(currency)
         if source == base:
             raise ValueError(f"Do not provide an FX history for base currency {base}.")
-        if source in rates:
+        if source in seen:
             raise ValueError(f"Duplicate FX history for {source}.")
         if history.source_currency != source or history.target_currency != base:
             raise ValueError(
@@ -339,6 +338,20 @@ def current_fx_rates_to_base(
             )
         if not history.bars:
             raise MarketDataUnavailable(f"FX history for {source}/{base} is empty.")
+        seen.add(source)
+        validated.append((source, history))
+    return base, validated
+
+
+def current_fx_rates_to_base(
+    histories: Mapping[str, FXRateHistory],
+    *,
+    base_currency: str,
+) -> dict[str, Decimal]:
+    """Convert FX histories into rates accepted by portfolio valuation."""
+    base, validated = _validated_fx_histories(histories, base_currency=base_currency)
+    rates = {base: Decimal("1")}
+    for source, history in validated:
         rates[source] = Decimal(str(history.latest.rate))
     return rates
 
@@ -349,32 +362,11 @@ def dated_fx_rates_to_base(
     base_currency: str,
 ) -> dict[str, dict[date, Decimal]]:
     """Convert FX histories into dated rates accepted by portfolio risk analysis."""
-    base = _normalize_currency_code(base_currency)
-    rates: dict[str, dict[date, Decimal]] = {}
-    for currency, history in histories.items():
-        source = _normalize_currency_code(currency)
-        if source == base:
-            raise ValueError(f"Do not provide an FX history for base currency {base}.")
-        if source in rates:
-            raise ValueError(f"Duplicate FX history for {source}.")
-        if history.source_currency != source or history.target_currency != base:
-            raise ValueError(
-                f"FX history for {source} must contain rates from {source} to {base}."
-            )
-        if not history.bars:
-            raise MarketDataUnavailable(f"FX history for {source}/{base} is empty.")
-        rates[source] = {
-            bar.date: Decimal(str(bar.rate))
-            for bar in history.bars
-        }
-    return rates
-
-
-def _normalize_currency_code(currency: str) -> str:
-    normalized = currency.strip().upper()
-    if len(normalized) != 3 or not normalized.isalpha():
-        raise ValueError(f"Invalid currency code: {currency!r}.")
-    return normalized
+    _, validated = _validated_fx_histories(histories, base_currency=base_currency)
+    return {
+        source: {bar.date: Decimal(str(bar.rate)) for bar in history.bars}
+        for source, history in validated
+    }
 
 
 def _parse_price(

@@ -7,6 +7,7 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Literal, Mapping
 
+from . import normalize_currency_code
 from .market_data import (
     FXRateHistory,
     FXRateProvider,
@@ -229,7 +230,4 @@ def build_analysis_snapshot(
 
 
 def _normalize_currency(currency: str) -> str:
-    normalized = currency.strip().upper()
-    if len(normalized) != 3 or not normalized.isalpha():
-        raise SnapshotInputError(f"Invalid base currency code: {currency!r}.")
-    return normalized
+    return normalize_currency_code(currency, error_cls=SnapshotInputError)

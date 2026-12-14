@@ -1,35 +1,24 @@
 """Shared market-data access with a per-conversation, time-limited cache.
 
 Large provider objects (price histories, fundamentals, news) are kept here
-instead of in ADK session state, which should stay small and JSON-friendly.
+instead of in ADK session state, which stays small and JSON-friendly.
 Entries are keyed by the conversation id stored in session state, so a new
-conversation can never see another conversation's data. Every result reports
-whether it came from the cache or was freshly retrieved, and when.
+conversation can never see another conversation's data.
 """
 
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Generic, Mapping, TypeVar
+from typing import Any, Callable, Generic, Mapping, TypeVar
 
 from ..timing import TimingCollector
-from .financial_statements import (
-    CompanyStatements,
-    StatementsProvider,
-    YahooFinanceStatementsProvider,
-)
-from .fundamentals import (
-    CompanyFundamentals,
-    FundamentalsError,
-    FundamentalsProvider,
-    YahooFinanceFundamentalsProvider,
-)
+from .financial_statements import CompanyStatements, StatementsProvider, YahooFinanceStatementsProvider
+from .fundamentals import CompanyFundamentals, FundamentalsError, FundamentalsProvider, YahooFinanceFundamentalsProvider
 from .market_data import FXRateProvider, PriceHistoryProvider, YahooFinanceProvider
 from .news import CompanyNews, NewsDataError, NewsProvider, YahooFinanceNewsProvider
 from .portfolio import Portfolio
 from .research import (
-    Evidence,
     MAX_CUMULATIVE_RESEARCH_SECONDS,
     MAX_TOPICS_PER_COMPANY_TURN,
     ResearchCache,
@@ -41,7 +30,6 @@ from .research import (
 from .snapshot import AnalysisSnapshot, HoldingKey, build_analysis_snapshot
 
 T = TypeVar("T")
-
 DEFAULT_TTL = timedelta(minutes=30)
 
 
@@ -50,10 +38,7 @@ class AnalysisDataUnavailable(RuntimeError):
 
     def __init__(self, snapshot: AnalysisSnapshot) -> None:
         self.snapshot = snapshot
-        details = "; ".join(
-            f"{issue.data_kind} {issue.identifier}: {issue.message}"
-            for issue in snapshot.issues
-        )
+        details = "; ".join(f"{i.data_kind} {i.identifier}: {i.message}" for i in snapshot.issues)
         super().__init__(
             "Cannot calculate portfolio analytics because required market "
             f"data is unavailable: {details}. Retrieval was already retried; no data was "
@@ -99,9 +84,7 @@ class MarketDataService:
         timing: TimingCollector | None = None,
     ) -> None:
         self._timing = timing
-        yahoo = None
-        if price_provider is None or fx_provider is None:
-            yahoo = YahooFinanceProvider(timing=timing)
+        yahoo = YahooFinanceProvider(timing=timing) if (price_provider is None or fx_provider is None) else None
         self._price_provider = price_provider or yahoo
         self._fx_provider = fx_provider or yahoo
         self._fundamentals_provider = fundamentals_provider
@@ -120,9 +103,13 @@ class MarketDataService:
         self._key_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self._research_caches: dict[str, ResearchCache] = {}
         self._research_budget: TurnResearchBudget | None = None
-        self._max_research_topics_per_company = MAX_TOPICS_PER_COMPANY_TURN
-        self._max_research_seconds_per_turn = MAX_CUMULATIVE_RESEARCH_SECONDS
-        self._per_research_task_seconds = TASK_BUDGET_SECONDS
+        self._budget_cfg = (MAX_TOPICS_PER_COMPANY_TURN, MAX_CUMULATIVE_RESEARCH_SECONDS, TASK_BUDGET_SECONDS)
+
+    def _new_budget(self) -> TurnResearchBudget:
+        topics, cumulative, per_task = self._budget_cfg
+        return TurnResearchBudget(
+            max_topics_per_company=topics, max_cumulative_seconds=cumulative, per_task_seconds=per_task
+        )
 
     def configure_research_budget(
         self,
@@ -131,17 +118,10 @@ class MarketDataService:
         max_cumulative_seconds: float = MAX_CUMULATIVE_RESEARCH_SECONDS,
         per_task_seconds: float = TASK_BUDGET_SECONDS,
     ) -> None:
-        self._max_research_topics_per_company = max_topics_per_company
-        self._max_research_seconds_per_turn = max_cumulative_seconds
-        self._per_research_task_seconds = per_task_seconds
+        self._budget_cfg = (max_topics_per_company, max_cumulative_seconds, per_task_seconds)
 
     def begin_research_turn(self) -> TurnResearchBudget:
-        """Reset per-turn research budgets at the start of a user turn."""
-        budget = TurnResearchBudget(
-            max_topics_per_company=self._max_research_topics_per_company,
-            max_cumulative_seconds=self._max_research_seconds_per_turn,
-            per_task_seconds=self._per_research_task_seconds,
-        )
+        budget = self._new_budget()
         with self._cache_lock:
             self._research_budget = budget
         return budget
@@ -149,26 +129,23 @@ class MarketDataService:
     def get_research_budget(self) -> TurnResearchBudget:
         with self._cache_lock:
             if self._research_budget is None:
-                self._research_budget = TurnResearchBudget(
-                    max_topics_per_company=self._max_research_topics_per_company,
-                    max_cumulative_seconds=self._max_research_seconds_per_turn,
-                    per_task_seconds=self._per_research_task_seconds,
-                )
+                self._research_budget = self._new_budget()
             return self._research_budget
 
     def get_research_cache(self, conversation_id: str) -> ResearchCache:
         with self._cache_lock:
-            cache = self._research_caches.get(conversation_id)
-            if cache is None:
-                cache = ResearchCache()
-                self._research_caches[conversation_id] = cache
-            return cache
+            return self._research_caches.setdefault(conversation_id, ResearchCache())
+
+    def _lazy(self, attr: str, factory: Callable[[], T]) -> T:
+        with self._cache_lock:
+            value = getattr(self, attr)
+            if value is None:
+                value = factory()
+                setattr(self, attr, value)
+            return value
 
     def get_research_client(self) -> ResearchClient:
-        with self._cache_lock:
-            if self._research_client is None:
-                self._research_client = WebClient()
-            return self._research_client
+        return self._lazy("_research_client", WebClient)
 
     def record_research_timing(
         self,
@@ -182,12 +159,7 @@ class MarketDataService:
     ) -> None:
         if self._timing:
             self._timing.record_research_call(
-                ticker=ticker,
-                topic=topic,
-                period=period,
-                status=status,
-                start_perf=start_perf,
-                stats=stats,
+                ticker=ticker, topic=topic, period=period, status=status, start_perf=start_perf, stats=stats
             )
 
     def set_timing(self, timing: TimingCollector | None) -> None:
@@ -204,8 +176,6 @@ class MarketDataService:
         provider_symbols: Mapping[HoldingKey, str],
         base_currency: str,
     ) -> Retrieved[AnalysisSnapshot]:
-        """Prices and FX rates for the original portfolio's holdings."""
-
         def fetch() -> AnalysisSnapshot:
             snapshot = build_analysis_snapshot(
                 portfolio,
@@ -222,57 +192,17 @@ class MarketDataService:
 
         return self._get(conversation_id, "snapshot", "portfolio", fetch)
 
-    def get_fundamentals(
-        self, conversation_id: str, provider_symbol: str
-    ) -> Retrieved[CompanyFundamentals]:
-        with self._cache_lock:
-            if self._fundamentals_provider is None:
-                self._fundamentals_provider = YahooFinanceFundamentalsProvider()
-            provider = self._fundamentals_provider
-        return self._get(
-            conversation_id,
-            "fundamentals",
-            provider_symbol,
-            lambda: provider.get_company_fundamentals(provider_symbol),
-        )
+    def get_fundamentals(self, conversation_id: str, provider_symbol: str) -> Retrieved[CompanyFundamentals]:
+        provider = self._lazy("_fundamentals_provider", YahooFinanceFundamentalsProvider)
+        return self._get(conversation_id, "fundamentals", provider_symbol, lambda: provider.get_company_fundamentals(provider_symbol))
 
-    def get_statements(
-        self, conversation_id: str, provider_symbol: str
-    ) -> Retrieved[CompanyStatements]:
-        with self._cache_lock:
-            if self._statements_provider is None:
-                self._statements_provider = YahooFinanceStatementsProvider(timing=self._timing)
-            provider = self._statements_provider
-        return self._get(
-            conversation_id,
-            "statements",
-            provider_symbol,
-            lambda: provider.get_company_statements(provider_symbol),
-        )
+    def get_statements(self, conversation_id: str, provider_symbol: str) -> Retrieved[CompanyStatements]:
+        provider = self._lazy("_statements_provider", lambda: YahooFinanceStatementsProvider(timing=self._timing))
+        return self._get(conversation_id, "statements", provider_symbol, lambda: provider.get_company_statements(provider_symbol))
 
-    def get_research(
-        self, conversation_id: str, identifier: str, gather: Callable[[ResearchClient], Evidence]
-    ) -> Retrieved[Evidence]:
-        """Cached web research; ``identifier`` must describe the whole query."""
-        with self._cache_lock:
-            if self._research_client is None:
-                self._research_client = WebClient()
-            client = self._research_client
-        return self._get(conversation_id, "research", identifier, lambda: gather(client))
-
-    def get_news(
-        self, conversation_id: str, provider_symbol: str
-    ) -> Retrieved[CompanyNews]:
-        with self._cache_lock:
-            if self._news_provider is None:
-                self._news_provider = YahooFinanceNewsProvider()
-            provider = self._news_provider
-        return self._get(
-            conversation_id,
-            "news",
-            provider_symbol,
-            lambda: provider.get_company_news(provider_symbol),
-        )
+    def get_news(self, conversation_id: str, provider_symbol: str) -> Retrieved[CompanyNews]:
+        provider = self._lazy("_news_provider", YahooFinanceNewsProvider)
+        return self._get(conversation_id, "news", provider_symbol, lambda: provider.get_company_news(provider_symbol))
 
     def invalidate(self, conversation_id: str) -> int:
         """Drop everything cached for a conversation; returns entries removed."""
@@ -280,55 +210,42 @@ class MarketDataService:
             keys = [key for key in self._cache if key[0] == conversation_id]
             for key in keys:
                 del self._cache[key]
-            lock_keys = [key for key in self._key_locks if key[0] == conversation_id]
-            for key in lock_keys:
-                if not self._key_locks[key].locked():
-                    del self._key_locks[key]
+            for key in [k for k in self._key_locks if k[0] == conversation_id and not self._key_locks[k].locked()]:
+                del self._key_locks[key]
             self._research_caches.pop(conversation_id, None)
         return len(keys)
 
-    def _get(
-        self,
-        conversation_id: str,
-        kind: str,
-        identifier: str,
-        fetch: Callable[[], T],
-    ) -> Retrieved[T]:
+    def _cache_lookup(self, key: tuple[str, str, str], started: float) -> Retrieved[Any] | None:
+        """Return a fresh cached entry (must be called under ``_cache_lock``)."""
+        now = self._clock()
+        cached = self._cache.get(key)
+        if cached is None or now - cached[1] > self._ttl:
+            return None
+        if self._timing:
+            self._timing.record_data_request(
+                kind=key[1], identifier=key[2], from_cache=True, attempts=0, start_perf=started
+            )
+        return Retrieved(
+            value=cached[0],
+            fetched_at=cached[1],
+            from_cache=True,
+            age_minutes=(now - cached[1]).total_seconds() / 60,
+        )
+
+    def _get(self, conversation_id: str, kind: str, identifier: str, fetch: Callable[[], T]) -> Retrieved[T]:
         key = (conversation_id, kind, identifier)
         started = time.perf_counter()
         with self._cache_lock:
-            now = self._clock()
-            cached = self._cache.get(key)
-            if cached is not None and now - cached[1] <= self._ttl:
-                if self._timing:
-                    self._timing.record_data_request(
-                        kind=kind, identifier=identifier, from_cache=True,
-                        attempts=0, start_perf=started,
-                    )
-                return Retrieved(
-                    value=cached[0],  # type: ignore[arg-type]
-                    fetched_at=cached[1],
-                    from_cache=True,
-                    age_minutes=(now - cached[1]).total_seconds() / 60,
-                )
+            hit = self._cache_lookup(key, started)
+            if hit is not None:
+                return hit
             key_lock = self._key_locks.setdefault(key, threading.Lock())
 
         with key_lock:
             with self._cache_lock:
-                now = self._clock()
-                cached = self._cache.get(key)
-                if cached is not None and now - cached[1] <= self._ttl:
-                    if self._timing:
-                        self._timing.record_data_request(
-                            kind=kind, identifier=identifier, from_cache=True,
-                            attempts=0, start_perf=started,
-                        )
-                    return Retrieved(
-                        value=cached[0],  # type: ignore[arg-type]
-                        fetched_at=cached[1],
-                        from_cache=True,
-                        age_minutes=(now - cached[1]).total_seconds() / 60,
-                    )
+                hit = self._cache_lookup(key, started)
+                if hit is not None:
+                    return hit
             fetch_start = time.perf_counter()
             attempts_box = [0]
             try:
@@ -337,8 +254,7 @@ class MarketDataService:
                 if self._timing:
                     self._timing.record_data_request(
                         kind=kind, identifier=identifier, from_cache=False,
-                        attempts=max(1, attempts_box[0]), start_perf=fetch_start,
-                        error=type(error).__name__,
+                        attempts=max(1, attempts_box[0]), start_perf=fetch_start, error=type(error).__name__,
                     )
                 raise
             now = self._clock()
@@ -346,21 +262,11 @@ class MarketDataService:
                 self._cache[key] = (value, now)
             if self._timing:
                 self._timing.record_data_request(
-                    kind=kind, identifier=identifier, from_cache=False,
-                    attempts=attempts_box[0], start_perf=fetch_start,
+                    kind=kind, identifier=identifier, from_cache=False, attempts=attempts_box[0], start_perf=fetch_start
                 )
             return Retrieved(value=value, fetched_at=now, from_cache=False, age_minutes=0.0)
 
-    def _fetch_with_retry(
-        self, kind: str, fetch: Callable[[], T], attempts_box: list[int]
-    ) -> T:
-        """Retry once-failed fundamentals, statements and news lookups.
-
-        Yahoo's info and statement endpoints fail intermittently, so a single
-        failure is not treated as final. Failures are never cached, and prices
-        (already retried per symbol), research and permanent input errors are not
-        retried here.
-        """
+    def _fetch_with_retry(self, kind: str, fetch: Callable[[], T], attempts_box: list[int]) -> T:
         if kind not in ("fundamentals", "statements", "news"):
             attempts_box[0] = 1
             return fetch()

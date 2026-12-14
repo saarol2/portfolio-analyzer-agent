@@ -8,6 +8,7 @@ from typing import Mapping
 
 import numpy as np
 
+from ..data import normalize_currency_code
 from ..data.market_data import PriceHistory
 from ..data.portfolio import Portfolio, PortfolioHolding
 from ..data.snapshot import AnalysisSnapshot
@@ -490,10 +491,7 @@ def _holding_key(holding: PortfolioHolding) -> HoldingKey:
 
 
 def _normalize_currency(currency: str) -> str:
-    normalized = currency.strip().upper()
-    if len(normalized) != 3 or not normalized.isalpha():
-        raise PortfolioAnalyticsError(f"Invalid currency code: {currency!r}.")
-    return normalized
+    return normalize_currency_code(currency, error_cls=PortfolioAnalyticsError)
 
 
 def _positive_decimal(value: FXRate, *, name: str) -> Decimal:

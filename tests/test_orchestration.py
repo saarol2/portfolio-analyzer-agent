@@ -10,10 +10,6 @@ from google.adk.tools import AgentTool
 from portfolio_analyzer.agents import create_portfolio_manager
 from portfolio_analyzer.data.market_data import MarketDataUnavailable
 from portfolio_analyzer.app import PortfolioChat
-from portfolio_analyzer.app import (
-    _detailed_company_summaries,
-    _replace_detailed_company_summaries,
-)
 from portfolio_analyzer.tools import state as st
 
 from fakes import CSV, ScriptedLlm, make_data
@@ -47,7 +43,7 @@ class AgentTreeTests(unittest.TestCase):
 
     def test_each_specialist_only_has_its_own_tools(self) -> None:
         agents = self.agent_tools()
-        self.assertEqual(tool_names(agents["financial_analyst"]), {"get_company_fundamentals", "get_financial_analysis", "compare_companies", "research_financial_development", "assess_bank_capital"})
+        self.assertEqual(tool_names(agents["financial_analyst"]), {"get_financial_analysis", "compare_companies", "research_financial_development"})
         self.assertEqual(tool_names(agents["news_analyst"]), {"get_company_news", "search_company_news", "research_company_development"})
         self.assertEqual(tool_names(agents["risk_analyst"]), {"get_portfolio_risk", "compare_scenario_risk"})
 
@@ -229,7 +225,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["peer_assessments"][0]["assessed_relationship"], "direct_competitor_candidate")
         self.assertEqual(result["data_retrieval"][0]["retrieval"], "fresh")
 
-    async def test_detailed_analysis_appends_the_tool_backed_summary_table(self) -> None:
+    async def test_detailed_analysis_calls_get_financial_analysis_with_detailed_mode(self) -> None:
         class DetailedAnalysisLlm(ScriptedLlm):
             @staticmethod
             def _plan(role: str, text: str, system_text: str = ""):
@@ -248,10 +244,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             ("financial_analyst", "get_financial_analysis"), self.pairs(result)
         )
-        table = result.text.split("## Detailed Company Summaries", 1)[1]
-        for ticker in ("AAA", "BBB.ST", "CCC.HE"):
-            self.assertIn(f"| {ticker} (", table)
-        self.assertEqual(table.count("| AAA ("), 1)
+        self.assertTrue(result.text)
 
     async def test_missing_price_history_fails_only_the_risk_analysis(self) -> None:
         chat = await self.chat()
@@ -349,65 +342,35 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await PortfolioChat(model=ScriptedLlm(), data=data).ask("hi")
 
+    async def test_duplicate_news_tool_calls_in_same_turn_are_short_circuited(self) -> None:
+        class LoopingNewsLlm(ScriptedLlm):
+            @staticmethod
+            def _plan(role: str, text: str, system_text: str = ""):
+                if role == "News Analyst":
+                    return [
+                        ("get_company_news", {"symbols": []}),
+                        ("get_company_news", {"symbols": ["AAA"]}),
+                        ("get_company_news", {"symbols": []}),
+                    ]
+                return ScriptedLlm._plan(role, text, system_text)
 
-class DetailedSummaryTableTests(unittest.TestCase):
-    def company(self, symbol, name=None, profile="standard", growth="12.0%"):
-        figures = {"growth": [{"name": "revenue_growth_fy", "display": growth, "basis": "fiscal year 2025"}]} if growth else {}
-        return {"provider_symbol": symbol, "company_name": name, "analysis_profile": profile, "figures": figures}
+        llm = LoopingNewsLlm()
+        chat = await self.chat(llm=llm)
+        _, _, news = chat.providers
 
-    def state(self, *entries):
-        symbols = ("AMZN", "GOOGL", "JPM")
-        return {
-            st.PORTFOLIO: [{"symbol": s, "exchange": "NASDAQ"} for s in symbols],
-            st.PROVIDER_SYMBOLS: {f"{s}|NASDAQ": s for s in symbols},
-            st.SUMMARY_LOG: [{"scope": scope, "companies": companies} for scope, companies in entries],
-        }
+        await chat.ask("Any recent news on my holdings?")
 
-    @staticmethod
-    def row_symbols(text):
-        rows = [l for l in text.splitlines() if l.startswith("| ") and not l.startswith("| Company")]
-        return [row.split("|")[1].strip().split(" ")[0] for row in rows]
+        self.assertEqual(len(news.calls), 3)  # fetched once for AAA, BBB.ST, CCC.HE
+        state = await chat.state()
+        self.assertIn(
+            "get_company_news:ok; get_company_news:already_retrieved; get_company_news:already_retrieved",
+            state[st.NEWS_FINDINGS],
+        )
 
-    def test_single_company_analysis_shows_only_that_company(self) -> None:
-        state = self.state(("selected", [self.company("AMZN", "Amazon.com, Inc.")]))
-        table = _detailed_company_summaries(state)
-        self.assertEqual(self.row_symbols(table), ["AMZN"])
-        self.assertIn("12.0% (fiscal year 2025)", table)
-
-    def test_comparison_shows_only_the_compared_companies_and_marks_non_holdings(self) -> None:
-        state = self.state(("comparison", [self.company("AMZN"), self.company("MSFT", "Microsoft")]))
-        table = _detailed_company_summaries(state)
-        self.assertEqual(self.row_symbols(table), ["AMZN", "MSFT"])
-        self.assertIn("MSFT (Microsoft) (comparison company)", table)
-        self.assertNotIn("GOOGL", table)
-
-    def test_full_portfolio_analysis_shows_every_holding_once(self) -> None:
-        companies = [self.company(s) for s in ("AMZN", "GOOGL", "JPM")]
-        table = _detailed_company_summaries(self.state(("portfolio", companies), ("portfolio", companies)))
-        self.assertEqual(self.row_symbols(table), ["AMZN", "GOOGL", "JPM"])
-
-    def test_missing_values_are_not_available_never_na_or_zero_and_empty_rows_are_dropped(self) -> None:
-        state = self.state(("portfolio", [self.company("AMZN"), self.company("GOOGL", growth=None)]))
-        table = _detailed_company_summaries(state)
-        self.assertEqual(self.row_symbols(table), ["AMZN"])
-        self.assertNotIn("N/A", table)
-        self.assertIn("not available", table)  # AMZN has no margin/FCF/valuation figures
-        self.assertIn("No figures could be retrieved for: GOOGL", table)
-        self.assertIn("is not zero", table)
-        self.assertIn("reporting currency", table)
-
-    def test_bank_only_table_has_no_free_cash_flow_column(self) -> None:
-        table = _detailed_company_summaries(self.state(("selected", [self.company("JPM", profile="financial")])))
-        self.assertNotIn("Free cash flow", table)
-        mixed = _detailed_company_summaries(self.state(("portfolio", [self.company("AMZN"), self.company("JPM", profile="financial")])))
-        self.assertIn("not applicable (bank)", mixed)
-
-    def test_model_written_table_is_replaced(self) -> None:
-        state = self.state(("selected", [self.company("AMZN")]))
-        old = "intro\n\n## Detailed Company Summaries\n\n| Holding |\n|---|\n| AMZN |\n| JPM |"
-        result = _replace_detailed_company_summaries(old, _detailed_company_summaries(state))
-        self.assertEqual(self.row_symbols(result), ["AMZN"])
-        self.assertEqual(result.count("## Detailed Company Summaries"), 1)
+        # Next turn resets the per-turn guard cleanly so the first call succeeds again.
+        await chat.ask("Any recent news on my holdings?")
+        state2 = await chat.state()
+        self.assertIn("get_company_news:ok; get_company_news:already_retrieved", state2[st.NEWS_FINDINGS])
 
 
 if __name__ == "__main__":

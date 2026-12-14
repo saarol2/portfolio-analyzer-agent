@@ -123,8 +123,8 @@ class FinancialAnalysisToolTests(unittest.TestCase):
         detailed = self.run_tool(data, "get_financial_analysis", ["AAA"], "detailed")["companies"][0]
         count = lambda c: sum(len(v) for v in c["figures"].values())
         self.assertLess(count(summary), count(detailed))
-        self.assertNotIn("history", summary)
-        self.assertIn("history", detailed)
+        self.assertNotIn("history_table", summary)
+        self.assertIn("history_table", detailed)
         names = {f["name"] for fs in summary["figures"].values() for f in fs}
         self.assertTrue({
             "operating_cash_flow_ttm",
@@ -133,15 +133,6 @@ class FinancialAnalysisToolTests(unittest.TestCase):
             "net_income_growth_latest_quarter_yoy",
             "roe_fy",
         } <= names)
-
-    def test_detailed_results_are_saved_for_the_final_summary_table(self) -> None:
-        ctx = context()
-
-        result = tool(make_financial_tools(make_data()[0]), "get_financial_analysis")(
-            [], "detailed", ctx
-        )
-
-        self.assertEqual(ctx.state[st.DETAILED_FINANCIAL_RESULTS], result)
 
     def test_failed_statements_are_reported_not_replaced(self) -> None:
         statements = FakeStatements()
@@ -328,17 +319,6 @@ class NewDevelopmentTests(unittest.TestCase):
         statements = FakeStatements().get_company_statements("AAA")
         quarterly = {**statements.quarterly, "Capital Expenditure": {d: -22.0 for d in statements.quarterly["Total Revenue"]}}
         self.assertTrue({"capex_high_relative_to_operating_cash_flow", "capital_expenditure_surge"} & self.codes(quarterly=quarterly))
-
-    def test_low_and_high_pe_are_flagged_but_not_called_cheap(self) -> None:
-        from dataclasses import replace
-        from decimal import Decimal
-        base = FakeFundamentals().get_company_fundamentals("AAA")  # P/E 13
-        for pe, code in ((Decimal("9"), "low_valuation"), (Decimal("55"), "high_valuation")):
-            metrics = {**base.metrics, "trailing_pe": replace(base.metrics["trailing_pe"], value=pe)}
-            result = analysis(fundamentals=replace(base, metrics=metrics))
-            dev = next(d for d in result.developments if d.code == code)
-            self.assertNotIn("undervalued", dev.summary.lower())
-        self.assertNotIn("low_valuation", {d.code for d in analysis().developments})
 
 
 class NonOperatingAndHistoryTests(unittest.TestCase):
