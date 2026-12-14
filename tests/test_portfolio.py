@@ -11,13 +11,10 @@ from portfolio_analyzer.data.portfolio import (
 
 
 class PortfolioCsvTests(unittest.TestCase):
-    SAMPLE = Path(__file__).resolve().parents[1] / "mock_positions.csv"
+    SAMPLE = Path(__file__).resolve().parent / "fixtures" / "sample_portfolio.csv"
 
-    @unittest.skipUnless(SAMPLE.exists(), "mock_positions.csv is git-ignored and absent")
     def test_loads_project_sample(self) -> None:
-        sample_path = self.SAMPLE
-
-        portfolio = load_portfolio_csv(sample_path)
+        portfolio = load_portfolio_csv(self.SAMPLE)
 
         self.assertEqual(len(portfolio.holdings), 7)
         self.assertEqual(portfolio.holdings[0].symbol, "ATCO-B")
