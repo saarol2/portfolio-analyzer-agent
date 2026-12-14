@@ -351,13 +351,73 @@ def _pdf_content(data: bytes, url: str, *, deadline: float | None = None) -> tup
     return "\f".join(texts), title, published, len(texts), total
 
 
-class WebClient:
-    """Keyless web search (DuckDuckGo via ``ddgs``) and polite page fetching."""
+_DDGS_DNS_CONFIGURED = False
 
-    def __init__(self, timeout: int = 12, *, search_timeout: int = 8) -> None:
+
+def _configure_ddgs_dns() -> None:
+    """Prefer the OS DNS resolver in primp when available (avoids hickory-dns IPv6 timeouts on Windows)."""
+    global _DDGS_DNS_CONFIGURED
+    if _DDGS_DNS_CONFIGURED:
+        return
+    _DDGS_DNS_CONFIGURED = True
+    try:
+        import ddgs.http_client as hc
+        import primp
+
+        if getattr(hc.primp.Client, "_uses_system_dns", False):
+            return
+        orig_client = primp.Client
+        orig_client(dns_resolver="system")  # verify support before wrapping
+
+        def _system_dns_client(*args: Any, **kwargs: Any):
+            kwargs.setdefault("dns_resolver", "system")
+            return orig_client(*args, **kwargs)
+
+        _system_dns_client._uses_system_dns = True  # type: ignore[attr-defined]
+        hc.primp.Client = _system_dns_client  # type: ignore[assignment]
+    except Exception:
+        pass
+
+
+class WebClient:
+    """Keyless web search (via ``ddgs``) and polite page fetching."""
+
+    SEARCH_BACKENDS: tuple[str, ...] = ("yahoo", "duckduckgo", "brave")
+    _BACKEND_COOLDOWN_SECONDS: float = 120.0
+    _EMPTY_BEFORE_FALLBACK: int = 2
+    _FAILURES_BEFORE_COOLDOWN: int = 3
+
+    def __init__(
+        self,
+        timeout: int = 12,
+        *,
+        search_timeout: int = 3,
+        backends: Sequence[str] = SEARCH_BACKENDS,
+    ) -> None:
         self._timeout = timeout
         self._search_timeout = search_timeout
+        self._backends = tuple(backends) or self.SEARCH_BACKENDS
         self._search_sem = threading.Semaphore(2)
+        self._cooldown_lock = threading.Lock()
+        self._backend_cooldown: dict[str, float] = {}
+        self._consecutive_empty: dict[str, int] = {}
+        self._consecutive_failures: dict[str, int] = {}
+        self._proven_backends: set[str] = set()
+
+    def _ordered_backends(self) -> list[str]:
+        now = time.monotonic()
+        with self._cooldown_lock:
+            active = [b for b in self._backends if now >= self._backend_cooldown.get(b, 0.0)]
+        return active or list(self._backends)
+
+    def _record_backend_failure(self, backend: str) -> None:
+        with self._cooldown_lock:
+            if backend in self._proven_backends:
+                return  # never ban a backend that has already returned live results
+            count = self._consecutive_failures.get(backend, 0) + 1
+            self._consecutive_failures[backend] = count
+            if count >= self._FAILURES_BEFORE_COOLDOWN:
+                self._backend_cooldown[backend] = time.monotonic() + self._BACKEND_COOLDOWN_SECONDS
 
     def search(
         self, query: str, max_results: int = 5, *, deadline: float | None = None, retry_counter: list[int] | None = None
@@ -368,34 +428,91 @@ class WebClient:
             raise PermanentResearchError(
                 f"Web search is unavailable: the 'ddgs' package is not installed ({error})"
             ) from None
+        _configure_ddgs_dns()
 
-        last_error: Exception | None = None
-        for attempt in range(2):
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.5:
-                    raise TransientResearchError(f"Search budget expired before query {query!r}")
-                req_timeout = max(2, min(self._search_timeout, int(remaining)))
-            else:
-                req_timeout = self._search_timeout
-            if attempt > 0:
-                if retry_counter is not None:
-                    retry_counter[0] += 1
-                time.sleep(min(0.4, max(0.0, (deadline - time.monotonic()) / 4)) if deadline else 0.4)
-            try:
-                with self._search_sem:
-                    results = DDGS(timeout=req_timeout).text(query, max_results=max_results)
-            except (ValueError, TypeError) as error:
-                raise PermanentResearchError(f"Search failed for {query!r}: {type(error).__name__}: {error}") from None
-            except Exception as error:
-                last_error = error
-                continue
-            return [
-                SearchHit(r.get("title", ""), str(r["href"]), r.get("body", ""))
-                for r in (results or ())
-                if str(r.get("href", "")).startswith(("http://", "https://")) and not is_search_redirect(str(r["href"]))
-            ]
-        raise TransientResearchError(f"Search failed for {query!r}: {type(last_error).__name__}: {last_error}")
+        with self._search_sem:
+            last_error: Exception | None = None
+            had_clean_empty = False
+            attempt_count = 0
+            for index, backend in enumerate(self._ordered_backends()):
+                # Primary backend gets one fast retry with a fresh client (primp intermittently hangs on IPv6/TLS).
+                max_attempts = 2 if index == 0 else 1
+                stop_backends = False
+                for _attempt in range(max_attempts):
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.5:
+                            if had_clean_empty:
+                                return []
+                            raise TransientResearchError(f"Search budget expired before query {query!r}")
+                        req_timeout = max(2, min(self._search_timeout, int(remaining)))
+                    else:
+                        req_timeout = self._search_timeout
+
+                    if attempt_count > 0 and retry_counter is not None:
+                        retry_counter[0] += 1
+                    attempt_count += 1
+
+                    backend_unsupported = False
+                    try:
+                        ddgs_client = DDGS(timeout=req_timeout)
+                        try:
+                            results = ddgs_client.text(query, max_results=max_results, backend=backend)
+                        except TypeError as error:
+                            if "backend" not in str(error):
+                                raise
+                            backend_unsupported = True
+                            results = ddgs_client.text(query, max_results=max_results)
+                    except (ValueError, TypeError) as error:
+                        raise PermanentResearchError(f"Search failed for {query!r}: {type(error).__name__}: {error}") from None
+                    except Exception as error:
+                        msg = str(error).lower()
+                        if "no results found" in msg:
+                            had_clean_empty = True
+                            with self._cooldown_lock:
+                                self._consecutive_failures[backend] = 0
+                                if "site:" in query.lower():
+                                    return []
+                                empty_streak = self._consecutive_empty.get(backend, 0) + 1
+                                self._consecutive_empty[backend] = empty_streak
+                            if (
+                                backend_unsupported
+                                or empty_streak < self._EMPTY_BEFORE_FALLBACK
+                                or (deadline is not None and deadline - time.monotonic() <= 4.0)
+                            ):
+                                return []
+                            break  # try next backend
+                        if any(tok in msg for tok in ("timed out", "timeout", "429", "403")):
+                            self._record_backend_failure(backend)
+                        last_error = error
+                        if backend_unsupported:
+                            stop_backends = True
+                            break
+                        continue
+
+                    hits = [
+                        SearchHit(r.get("title", ""), str(r["href"]), r.get("body", ""))
+                        for r in (results or ())
+                        if str(r.get("href", "")).startswith(("http://", "https://")) and not is_search_redirect(str(r["href"]))
+                    ]
+                    if hits:
+                        with self._cooldown_lock:
+                            self._proven_backends.add(backend)
+                            self._consecutive_empty[backend] = 0
+                            self._consecutive_failures[backend] = 0
+                        return hits
+                    had_clean_empty = True
+                    with self._cooldown_lock:
+                        self._consecutive_failures[backend] = 0
+                    if backend_unsupported:
+                        return []
+                    break
+                if stop_backends:
+                    break
+
+            if had_clean_empty:
+                return []
+            raise TransientResearchError(f"Search failed for {query!r}: {type(last_error).__name__}: {last_error}")
 
     def fetch(
         self, url: str, *, deadline: float | None = None, retry_counter: list[int] | None = None
@@ -426,6 +543,10 @@ class WebClient:
                 normalized, title, text, published, now,
                 pages_read=read, pages_total=total, date_source="PDF metadata" if published else "",
             )
+        if "text/plain" in content_type:
+            raw_text = body.decode("utf-8", errors="replace")
+            text = "\n".join(line.strip() for line in raw_text.splitlines() if line.strip())
+            return Page(normalized, "", text, None, now)
         if any(kind in content_type for kind in ("html", "text", "xml")):
             title, text, published, links = extract_page(body.decode("utf-8", errors="replace"), normalized)
             return Page(
@@ -737,24 +858,52 @@ def assess_evidence(sources: Sequence[Source], causes: Sequence[str], topic: str
 # query building, topic/period normalization & reuse cache
 
 
+def _query_period(period: str) -> tuple[str, bool]:
+    """Return a concise ``(search_period, is_quarterly)`` pair for web search queries."""
+    text = " ".join((period or "").strip().split())
+    lower = text.lower()
+    if not text or lower in {"latest", "latest reported quarter", "not determined", "period not determined"}:
+        return "", "quarter" in lower
+    q_match = re.search(r"\bq([1-4])\s*(20\d\d)\b|\b(20\d\d)\s*q([1-4])\b", lower)
+    if q_match:
+        q = q_match.group(1) or q_match.group(4)
+        y = q_match.group(2) or q_match.group(3)
+        return f"Q{q} {y}", True
+    word_q = re.search(r"\b(first|second|third|fourth)\s+quarter\b.*?\b(20\d\d)\b", lower)
+    if word_q:
+        q_num = {"first": "1", "second": "2", "third": "3", "fourth": "4"}[word_q.group(1)]
+        return f"Q{q_num} {word_q.group(2)}", True
+    date_match = re.search(r"\b(20\d\d)-(\d{2})-\d{2}\b", lower)
+    if date_match:
+        y, m = date_match.group(1), int(date_match.group(2))
+        if "quarter" in lower and "full year" not in lower:
+            return f"Q{(m - 1) // 3 + 1} {y}", True
+        return y, False
+    year = re.search(r"\b(20\d\d)\b", lower)
+    if year and any(w in lower for w in ("full year", "fiscal year", "fy", "trailing 12", "ttm")):
+        return year.group(1), False
+    quarterly = bool(re.search(r"\bq[1-4]\b|quarter", lower)) and "full year" not in lower
+    return text, quarterly
+
+
 def build_queries(company: str, domain: str | None, topic: str, period: str, causes: Sequence[str] = ()) -> list[str]:
     """Build prioritized search queries: official company/filing sources first, general news last."""
-    short = " ".join(topic.split()[:8])
-    year = re.search(r"\b(20\d\d)\b", period)
-    quarterly = bool(re.search(r"\bq[1-4]\b|quarter", period.lower())) and "full year" not in period.lower()
+    short = " ".join(topic.split()[:6])
+    q_period, quarterly = _query_period(period)
+    year = re.search(r"\b(20\d\d)\b", q_period or period)
     raw: list[str] = []
     if domain:
-        raw.append(f"{company} {short} {period} site:{domain}")
+        raw.append(f"{company} {short} {q_period} site:{domain}")
         raw.append(
-            f"{company} {period} earnings release site:{domain}" if quarterly
-            else f"{company} annual report {year.group(1) if year else period} site:{domain}"
+            f"{company} {q_period} earnings release site:{domain}" if quarterly
+            else f"{company} annual report {year.group(1) if year else q_period} site:{domain}"
         )
     raw.extend([
-        f"{company} {'quarterly report 10-Q' if quarterly else 'annual report 10-K'} {period}",
-        f"{company} {period} earnings release {short}",
-        f"{company} {short} {period} site:sec.gov",
-        f"{company} {period} earnings call transcript {short}",
-        f"{company} {short} {period}",
+        f"{company} {'quarterly report 10-Q' if quarterly else 'annual report 10-K'} {q_period}",
+        f"{company} {q_period} earnings release {short}",
+        f"{company} {short} {q_period} site:sec.gov",
+        f"{company} {q_period} earnings call transcript {short}",
+        f"{company} {short} {q_period}",
     ])
     seen: set[str] = set()
     queries: list[str] = []
@@ -1383,10 +1532,25 @@ def supporting_sources(evidence: Evidence, causes: Sequence[str]) -> list[dict[s
 
 
 def inspection_problems(evidence: Evidence) -> list[dict[str, str]]:
-    """Official sources found but not (or only partly) inspected, each with the reason."""
-    problems = [{"url": f["url"], "reason": f["reason"]} for f in evidence.failed if f.get("tier", "3") in ("1", "2")]
-    problems += [{"url": n["url"], "reason": n["reason"]} for n in evidence.not_attempted]
-    problems += [{"url": w.split(": ", 1)[0], "reason": w.split(": ", 1)[1]} for w in evidence.warnings if ": " in w and w.startswith(("http://", "https://"))]
+    """Official sources that genuinely failed or were only partly inspected, each with the reason."""
+    has_official = any(s.tier <= 2 for s in evidence.sources)
+    problems = [
+        {"url": f["url"], "reason": f["reason"]}
+        for f in evidence.failed
+        if f.get("tier", "3") in ("1", "2")
+        and "report links were followed" not in f["reason"]
+        and "sources was reached" not in f["reason"]
+    ]
+    problems += [
+        {"url": n["url"], "reason": n["reason"]}
+        for n in evidence.not_attempted
+        if not has_official or "fetch limit reached" not in n["reason"]
+    ]
+    problems += [
+        {"url": w.split(": ", 1)[0], "reason": w.split(": ", 1)[1]}
+        for w in evidence.warnings
+        if ": " in w and w.startswith(("http://", "https://"))
+    ]
     return problems
 
 

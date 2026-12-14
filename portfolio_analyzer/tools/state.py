@@ -204,7 +204,10 @@ def research_section(text: str, state: Mapping[str, Any], since: int) -> str:
         if entry["supporting"] and entry.get("official_source_retrieved") is False:
             head += " [no official filing, report or release was inspected: news/analysis only, so no cause can be treated as established]"
         if not entry["supporting"]:
-            lines.append(f"{head}: no relevant source was found, so the cause is an UNVERIFIED HYPOTHESIS.")
+            if entry.get("search_failed"):
+                lines.append(f"{head}: web search failed or timed out before sources could be retrieved, so the cause remains an UNVERIFIED HYPOTHESIS.")
+            else:
+                lines.append(f"{head}: no relevant source was found, so the cause is an UNVERIFIED HYPOTHESIS.")
         else:
             groups: dict[str, list[str]] = {}
             for cause, label in entry["causes"].items():
@@ -219,7 +222,10 @@ def research_section(text: str, state: Mapping[str, Any], since: int) -> str:
                     lines.append(f"  - {src['citation']}")
                 else:
                     lines.append(f"  - {src['citation']}: \"{src['excerpt']}\"{where}")
-        for problem in entry.get("problems") or []:
+        problems = entry.get("problems") or []
+        if entry.get("official_source_retrieved"):
+            problems = problems[:2]
+        for problem in problems:
             lines.append(f"  - NOT inspected / only partly inspected: {problem['url']} ({problem['reason']})")
     if not lines:
         return ""

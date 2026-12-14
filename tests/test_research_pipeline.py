@@ -237,6 +237,73 @@ class SearchResultTests(unittest.TestCase):
             hits = WebClient().search("essity annual report")
         self.assertEqual([h.url for h in hits], [ANNUAL])
 
+    def test_no_results_found_exception_returns_empty_without_failing(self) -> None:
+        calls: list[str] = []
+
+        def fake_text(q, max_results=5, backend="auto"):
+            calls.append(backend)
+            raise RuntimeError("No results found.")
+
+        fake = SimpleNamespace(DDGS=lambda timeout=6: SimpleNamespace(text=fake_text))
+        client = WebClient(backends=("yahoo", "brave"))
+        with mock.patch.dict(sys.modules, {"ddgs": fake}):
+            self.assertEqual(client.search("narrow query 1"), [])
+            self.assertEqual(client.search("narrow query 2"), [])
+        self.assertEqual(calls, ["yahoo", "yahoo", "brave"])
+
+    def test_timed_out_backend_retries_then_falls_back_and_cools_down(self) -> None:
+        calls: list[str] = []
+
+        def fake_text(q, max_results=5, backend="auto"):
+            calls.append(backend)
+            if backend == "duckduckgo":
+                raise RuntimeError("operation timed out")
+            return [{"title": "Report", "href": ANNUAL, "body": "snippet"}]
+
+        fake = SimpleNamespace(DDGS=lambda timeout=3: SimpleNamespace(text=fake_text))
+        client = WebClient(backends=("duckduckgo", "yahoo"))
+        with mock.patch.dict(sys.modules, {"ddgs": fake}):
+            first = client.search("q1")
+            second = client.search("q2")
+            third = client.search("q3")
+        self.assertEqual([h.url for h in first], [ANNUAL])
+        self.assertEqual([h.url for h in second], [ANNUAL])
+        self.assertEqual([h.url for h in third], [ANNUAL])
+        # After 3 consecutive duckduckgo timeouts (2 on q1 + 2 on q2 -> cooldown at 3), q3 goes straight to yahoo.
+        self.assertEqual(calls, ["duckduckgo", "duckduckgo", "yahoo", "duckduckgo", "duckduckgo", "yahoo", "yahoo"])
+
+    def test_build_queries_compacts_verbose_period_phrases(self) -> None:
+        q_ttm = build_queries("Alphabet Inc.", "abc.xyz", "non-operating gains", "trailing 12 months ending 2026-09-30")
+        self.assertTrue(all("trailing 12 months" not in q.lower() for q in q_ttm))
+        self.assertIn("2026", q_ttm[0])
+        q_qtr = build_queries("Alphabet Inc.", "abc.xyz", "net income decline", "quarter ending 2026-09-30")
+        self.assertIn("Q3 2026", q_qtr[0])
+        self.assertIn("quarterly report 10-Q Q3 2026", q_qtr[2])
+
+    def test_research_section_distinguishes_search_failure_from_no_sources(self) -> None:
+        from portfolio_analyzer.tools import state as st
+
+        state = {
+            st.RESEARCH_LOG: [
+                {
+                    "company": "Alphabet Inc.",
+                    "symbol": "GOOGL",
+                    "topic": "capital expenditure",
+                    "period": "full year 2025",
+                    "causes": {"data centers": "unconfirmed"},
+                    "supporting": [],
+                    "official_source_retrieved": False,
+                    "problems": [],
+                    "timed_out": False,
+                    "budget_exhausted": False,
+                    "search_failed": True,
+                }
+            ]
+        }
+        section = st.research_section("", state, 0)
+        self.assertIn("web search failed or timed out", section)
+        self.assertIn("UNVERIFIED HYPOTHESIS", section)
+
 
 # --------------------------------------------------------------------------------------
 # Official-source prioritisation
@@ -395,6 +462,28 @@ class InaccessibleSourceTests(unittest.TestCase):
         self.assertFalse(out["evidence_assessment"]["official_source_retrieved"])
         self.assertNotIn("8,919", str(out["sources"]))
         self.assertEqual(out["official_sources_not_inspected"][0]["url"], ANNUAL)
+
+    def test_inspection_problems_hides_routine_skips_when_official_sources_exist(self) -> None:
+        from portfolio_analyzer.data.research import Evidence, Source
+
+        official = Source("S1", ANNUAL, "Annual Report 2025", 1, "company annual/interim report", None, NOW)
+        evidence = Evidence(
+            topic=TOPIC,
+            sources=[official],
+            queries=[],
+            searches_failed=[],
+            failed=[
+                {"url": HUB, "tier": "2", "kind": "company investor material", "reason": "fetched, but the page has almost no readable text - its report links were followed"},
+                {"url": OLD_ANNUAL, "tier": "1", "kind": "company annual/interim report", "reason": "opened and relevant, but not used: the limit of 4 sources was reached"},
+                {"url": "https://www.sec.gov/blocked.htm", "tier": "1", "kind": "SEC filing", "reason": "Could not fetch: HTTP Error 403"},
+            ],
+            not_attempted=[
+                {"url": "https://www.essity.com/extra.pdf", "tier": "1", "kind": "company annual/interim report", "reason": "found by search but not opened: fetch limit reached"},
+            ],
+            warnings=[f"{ANNUAL}: only 300 of 400 pages could be read; later pages were not searched."],
+        )
+        urls = [p["url"] for p in inspection_problems(evidence)]
+        self.assertEqual(urls, ["https://www.sec.gov/blocked.htm", ANNUAL])
 
     def test_a_failed_search_is_reported_and_the_research_still_uses_what_it_has(self) -> None:
         client = FakeResearch([], {}, search_error=ResearchError("Search failed: TimeoutException"))

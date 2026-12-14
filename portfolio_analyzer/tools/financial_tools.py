@@ -347,6 +347,7 @@ async def research_company(
         "problems": inspection_problems(ev),
         "timed_out": ev.timed_out,
         "budget_exhausted": bool(exhausted_reason),
+        "search_failed": bool(ev.searches_failed) and not ev.sources,
     })
 
     status, guidance = _research_status_and_guidance(
