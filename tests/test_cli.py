@@ -86,6 +86,7 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
         out = buffer.getvalue()
         self.assertIn("Portfolio Manager", out)  # panel title
         self.assertIn("bold", out)
+        self.assertIn("https://example.test", out)  # plain URL shown visibly, not hidden in hyperlink
         self.assertNotIn("**", out)
         self.assertNotIn("|---|", out)  # table is drawn, not echoed raw
 

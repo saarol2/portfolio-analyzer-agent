@@ -36,9 +36,15 @@ LOAD_ERRORS = (PortfolioCsvError, SymbolMapError, YahooSymbolResolutionError, OS
 
 
 def show_answer(console: Console, text: str) -> None:
-    """Markdown in a panel on a terminal; the raw text when piped or redirected."""
+    """Markdown in a panel on a terminal (with visible plain URLs); raw text when piped."""
     if console.is_terminal:
-        console.print(Panel(Markdown(text), title="Portfolio Manager", border_style="green"))
+        console.print(
+            Panel(
+                Markdown(text, hyperlinks=False),
+                title="Portfolio Manager",
+                border_style="green",
+            )
+        )
     else:
         console.print(text, markup=False, highlight=False, soft_wrap=True)
 

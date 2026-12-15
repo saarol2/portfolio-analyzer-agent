@@ -28,6 +28,7 @@ RISK_FINDINGS = "risk_findings"
 # links no tool ever returned. Separate keys avoid parallel branches overwriting
 # each other's list.
 NEWS_SOURCES = "sources_news"
+NEWS_LOG = "news_log"  # one entry per news call: symbol + retrieved article citations
 RESEARCH_SOURCES = "sources_research"
 RESEARCH_LOG = "research_log"  # one entry per research call: topic, label ceilings, supporting sources
 
@@ -172,6 +173,53 @@ def describe_portfolio(state: Mapping[str, Any]) -> str:
 def record_sources(state: Any, key: str, urls: list[str]) -> None:
     """Remember URLs a tool returned (assign a new list so ADK records the change)."""
     state[key] = sorted({*(state.get(key) or []), *urls})
+
+
+def record_news(state: Any, entry: dict[str, Any]) -> None:
+    """Keep what a news call retrieved (assign a new list so ADK records the change)."""
+    state[NEWS_LOG] = [*(state.get(NEWS_LOG) or []), entry]
+
+
+def news_section(text: str, state: Mapping[str, Any], since: int) -> str:
+    """List verified Yahoo Finance news citations retrieved this turn if omitted from ``text``.
+
+    Keeps links visible even when the manager condenses specialist notes, while
+    preferring non-low-priority articles and capping broad multi-company scans.
+    """
+    entries = (state.get(NEWS_LOG) or [])[since:]
+    if not entries:
+        return ""
+    mentioned = {_normalize_url(u) for u in re.findall(r"https?://[^\s<>\"']+", text)}
+    by_symbol: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        symbol = str(entry.get("symbol") or "")
+        articles = entry.get("articles") or []
+        by_symbol.setdefault(symbol, []).extend(articles)
+    multi = len(by_symbol) > 1
+    per_symbol_limit = 2 if multi else 5
+    total_limit = 6 if multi else 5
+
+    selected: list[str] = []
+    seen_urls: set[str] = set()
+    for articles in by_symbol.values():
+        with_url = [a for a in articles if a.get("url")]
+        preferred = [a for a in with_url if not a.get("low_priority")]
+        candidates = preferred if preferred else (with_url if not multi else [])
+        added_for_symbol = 0
+        for article in candidates:
+            norm = _normalize_url(article["url"])
+            if norm in seen_urls or norm in mentioned:
+                continue
+            seen_urls.add(norm)
+            selected.append(f"- {article['citation']}")
+            added_for_symbol += 1
+            if added_for_symbol >= per_symbol_limit or len(selected) >= total_limit:
+                break
+        if len(selected) >= total_limit:
+            break
+    if not selected:
+        return ""
+    return "**News sources** (Yahoo Finance):\n" + "\n".join(selected)
 
 
 def record_research(state: Any, entry: dict[str, Any]) -> None:

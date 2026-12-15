@@ -459,6 +459,29 @@ class SourcePassthroughTests(unittest.IsolatedAsyncioTestCase):
         second = await chat.ask("What is the volatility of AAA?")
         self.assertNotIn("Evidence check", second.text)
 
+    async def test_news_citations_reach_the_final_answer_even_if_the_model_omits_them(self) -> None:
+        chat = await self.chat()
+        result = await chat.ask("Any recent news on my holdings?")
+
+        self.assertIn("News sources", result.text)
+        self.assertIn("https://news.example/AAA/a1", result.text)
+        self.assertEqual(result.unverified_links, [])
+
+        follow_up = await chat.ask("What is the volatility of AAA?")
+        self.assertNotIn("News sources", follow_up.text)
+
+    async def test_already_linked_news_sources_are_not_repeated(self) -> None:
+        chat = await self.chat()
+        await chat.ask("Any recent news on my holdings?")
+        state = await chat.state()
+        already_linked = (
+            "Summary with [a1](https://news.example/AAA/a1), "
+            "[b1](https://news.example/BBB.ST/a1), "
+            "[c1](https://news.example/CCC.HE/a1)."
+        )
+        section = st.news_section(already_linked, state, 0)
+        self.assertEqual(section, "")
+
     async def test_data_freshness_section_surfaces_lagging_or_omitted_statement_dates(self) -> None:
         from types import SimpleNamespace
         from portfolio_analyzer.app import TraceRecorder

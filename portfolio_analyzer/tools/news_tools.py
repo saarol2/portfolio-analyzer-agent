@@ -144,6 +144,19 @@ def make_news_tools(data: MarketDataService) -> list[Callable]:
                 companies.append(serialize_news(result.value))
                 retrieval.append({"symbol": ticker, **result.metadata()})
         st.record_sources(state, st.NEWS_SOURCES, [a["url"] for c in companies for a in c["articles"] if a["url"]])
+        for company in companies:
+            st.record_news(state, {
+                "symbol": company["provider_symbol"],
+                "articles": [
+                    {
+                        "url": a["url"],
+                        "citation": a["citation"],
+                        "low_priority": bool(a["assessment"]["low_priority"]),
+                    }
+                    for a in company["articles"]
+                    if a["url"]
+                ],
+            })
         return {
             "status": "ok" if companies else "error",
             "companies": companies,
@@ -170,6 +183,18 @@ def make_news_tools(data: MarketDataService) -> list[Callable]:
             return {"status": "error", "message": f"No news could be retrieved for {symbol}: {error}"}
         company = serialize_news(result.value)
         st.record_sources(state, st.NEWS_SOURCES, [a["url"] for a in company["articles"] if a["url"]])
+        st.record_news(state, {
+            "symbol": company["provider_symbol"],
+            "articles": [
+                {
+                    "url": a["url"],
+                    "citation": a["citation"],
+                    "low_priority": bool(a["assessment"]["low_priority"]),
+                }
+                for a in company["articles"]
+                if a["url"]
+            ],
+        })
         return {
             "status": "ok",
             "scope": "general news search outside the portfolio",

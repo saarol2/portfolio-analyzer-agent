@@ -309,6 +309,7 @@ class PortfolioChat:
             raise RuntimeError("Call start() with a portfolio CSV first.")
         first_call = len(self._trace.calls)
         before = await self.state()
+        news_before = len(before.get(st.NEWS_LOG) or [])
         researched_before = len(before.get(st.RESEARCH_LOG) or [])
         self._trace.begin_turn()
         self._timing.begin_turn()
@@ -331,6 +332,9 @@ class PortfolioChat:
             freshness = self._trace.data_freshness_section(text)
             if freshness:
                 text = f"{text}\n\n{freshness}" if text else freshness
+            news_sources = st.news_section(text, state, news_before)
+            if news_sources:
+                text = f"{text}\n\n{news_sources}" if text else news_sources
             sources = st.research_section(text, state, researched_before)
             if sources:
                 text = f"{text}\n\n{sources}" if text else sources
